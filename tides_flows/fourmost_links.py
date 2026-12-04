@@ -23,14 +23,12 @@ for its S10 partner and link to it in the same run. If S10 also waited for pendi
 new rows could wait for each other for ever. 'ambiguous' is always waited for: it resolves by
 itself (fourmost_sync.reconcile_ambiguous), whatever the other row does.
 
-ASSUMPTION, NOT YET CONFIRMED BY 4MOST (Chris, 2026-12-04): linked_targ_id takes the partner's
-4FS_WI id (`id` in the POST response, our pk_4most), which we get immediately. Jake's email says
-"same format as the ostd_targ_id"; if 4MOST answers that it must be the OSTD targ_id, change
-link_value() to use ostd_targ_id and make link_decision() wait until the partner has one.
+CONFIRMED BY 4MOST (Jake, 2026-12-04): linked_targ_id takes the partner's 4FS_WI primary key
+(`id` in the POST response, our pk_4most), not its ostd_targ_id, because it is available at once.
 check_linked_objects() is the safety net: after OSTD ingestion both targets of a correct link
 share one ostd_u_obj_id.
 
-CONFIRMED BY 4MOST (2026-12): a target may be linked to an inactive target or to one that is itself
+Also confirmed by 4MOST (2026-12): a target may be linked to an inactive target or to one that is itself
 linked (link_decision links to any partner with a pk_4most, active or not), and the two targets stay
 independent for is_active and mag PATCHes.
 """
@@ -61,7 +59,7 @@ def find_partner(conn, other, ra, dec):
 
 
 def link_value(partner):
-    """What we send as linked_targ_id. The one line to change if 4MOST wants the OSTD targ_id."""
+    """What we send as linked_targ_id: the partner's 4FS_WI primary key (confirmed by 4MOST, 2026-12-04)."""
     return int(partner['pk_4most'])
 
 

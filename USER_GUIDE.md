@@ -631,12 +631,7 @@ After linking, the two targets are **independent** (confirmed by 4MOST, 2026-12)
 - a target may be linked to an **inactive** target, or to one that is **itself linked**. The rule above does both: it links to any partner that has a `pk_4most`, active or not;
 - of the ids, only **`ostd_u_obj_id`** is 64-bit and returned as a string. `id`, `ostd_targ_id` and `linked_targ_id` are ordinary integers. We `int()` every id we read either way.
 
-**Not yet confirmed by 4MOST (2026-12-04).** We send the partner's **4FS_WI id** (`pk_4most`), which we get immediately. Jake's announcement says the field has "the same format as the ostd_targ_id". If 4MOST answers that it must be the OSTD `targ_id`:
-- change `link_value()` to `ostd_targ_id`;
-- make `link_decision()` wait until the partner has one;
-- run `sync_ostd` hourly.
-
-Until that is confirmed, don't go live with S16. Questions for 4MOST: §15.
+**Which id is linked: confirmed by 4MOST (Jake, 2026-12-04).** `linked_targ_id` is the partner's **4FS_WI primary key** (`id` in the POST response, our `pk_4most`), not its `ostd_targ_id`. Jake first intended the OSTD id, then chose the primary key because it is available at once. So linking never waits for OSTD ingestion, and `sync_ostd` stays daily. `check_linked_objects()` (§8.5) still checks every link after ingestion. Remaining questions for 4MOST: §15.
 
 **Tables** (migration 005):
 - `s16.uploads`, `s16.targets` (the S16 outbox), `s16.events`;
@@ -1130,12 +1125,12 @@ From the October 2026 review (the full report is in the maintainer's notes, `imp
 5. What do `t_exp_b/s = 4300` vs `t_exp_d/g = 38` mean?
 6. Is survey 5 (`S_test`) usable for our development?
 
-**Open questions for 4MOST on linked targets (§8.7); 1 blocks S16 go-live** (waiting for Jake, 2026-12)
-1. Is `linked_targ_id` the 4FS_WI `id` returned by the POST (our `pk_4most`), as we assume, or the OSTD `ostd_targ_id`?
+**Open questions for 4MOST on linked targets (§8.7)** (asked 2026-12; neither blocks go-live)
 3. Does 4FS_WI/OSTD check the linked target: its position, or which surveys may link? In particular, is a `linked_targ_id` accepted when it points at a target posted with **another survey's key** (S16 → S10, S10 → S16)? If the linked id is unknown, is the POST rejected, or is the target ingested unlinked?
 7. Before OSTD is switched on, can we DELETE any of our own targets, including one another survey's target links to? Does the linked one then fail to ingest, or ingest unlinked? Is there a date after which DELETE stops working?
 
 Answered (2026-12):
+- 1: `linked_targ_id` is the 4FS_WI primary key (our `pk_4most`), not `ostd_targ_id` (Jake, 2026-12-04).
 - 2: there is no key that covers all surveys; TiDES holds both the S10 and the S16 key. Whether a link across the two keys is accepted is now part of 3.
 - 4: yes, a target may link to an inactive target, and to one that is itself linked.
 - 5: yes, linked targets stay independent for `is_active` and `mag` PATCHes.
