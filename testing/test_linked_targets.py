@@ -142,13 +142,16 @@ def test_cleanup_tool(engine, conn, fake, a, b):
     check(all(('S16-C' in l) != ('excluded: name-startswith' in l) for l in lines) and len(lines) > 1,
           "a filter 4MOST ignored is still applied here")
 
-    code, out = tool('--survey', 's10', '--name', 'ORPHAN-1', '--yes', answer='0')
+    code, out = tool('--survey', 's10', '--name', 'ORPHAN-1', '--delete', '--yes', answer='0')
     check(code == 1 and 9001 in fake.targets, "wrong confirmation -> nothing changed")
-    code, out = tool('--survey', 's10', '--name', 'ORPHAN-1', '--yes', answer='1')
-    check(code == 0 and 9001 not in fake.targets, "orphan (not in our DB) deleted")
+    code, out = tool('--survey', 's10', '--name', 'ORPHAN-1', '--delete', '--yes', answer='1')
+    check(code == 0 and 9001 not in fake.targets, "orphan (not in our DB) deleted with --delete")
 
     pk_q = s10(conn, q)['pk_4most']
     code, out = tool('--survey', 's10', '--pk', str(pk_q), '--yes', '--confirm-count', '1')
+    check(code == 0 and fake.targets[pk_q]['is_active'] is False and not s10(conn, q)['active']
+          and s10(conn, q)['pk_4most'] == pk_q, "default action: deactivate (not delete), local row kept")
+    code, out = tool('--survey', 's10', '--pk', str(pk_q), '--delete', '--yes', '--confirm-count', '1')
     rq = s10(conn, q)
     check(code == 0 and pk_q not in fake.targets, "S10 test target deleted from 4MOST")
     check(rq['pk_4most'] is None and not rq['active'] and not rq['sync_pending'], "local row cleared")
@@ -160,24 +163,24 @@ def test_cleanup_tool(engine, conn, fake, a, b):
     check(logged == 1, "DELETE logged in tides_4most_log with the S10 survey")
 
     pk_r = s10(conn, r)['pk_4most']
-    code, out = tool('--survey', 's10', '--pk', str(pk_r), '--yes', '--confirm-count', '1')
+    code, out = tool('--survey', 's10', '--pk', str(pk_r), '--delete', '--yes', '--confirm-count', '1')
     check('NB: linked to it' in out and f"s16 row {s}" in out, "S16 target linked to a deleted S10 target is reported")
 
     pk_a = s10(conn, a)['pk_4most']                         # ingested in [J]
+    code, out = tool('--survey', 's10', '--pk', str(pk_a), '--delete', '--yes', '--confirm-count', '1')
+    check(pk_a in fake.targets and 'cannot delete' in out, "ingested target not deleted")
     code, out = tool('--survey', 's10', '--pk', str(pk_a), '--yes', '--confirm-count', '1')
-    check(pk_a in fake.targets and 'use --deactivate-ingested' in out, "ingested target not deleted")
-    code, out = tool('--survey', 's10', '--pk', str(pk_a), '--deactivate-ingested', '--yes', '--confirm-count', '1')
     check(fake.targets[pk_a]['is_active'] is False and not s10(conn, a)['active'], "ingested target deactivated instead")
 
     pk_b = s16(conn, b)['pk_4most']
-    code, out = tool('--survey', 's10', '--pk', str(pk_b), '--yes', '--confirm-count', '1')
+    code, out = tool('--survey', 's10', '--pk', str(pk_b), '--delete', '--yes', '--confirm-count', '1')
     check(pk_b in fake.targets and 'not visible with the s10 key' in out, "S16 target cannot be touched with the S10 key")
 
     fake.targets[9003] = dict(fake.targets.get(9002), id=9003, name='ORPHAN-2', subsurvey='tides-sn')
     os.environ['FOURMOST_SCHEMA'] = 'https://4most.mpe.mpg.de/QFSwi/targetCat/transients/'
     n_calls = len(fake.calls)          # (the fake answers these too: nothing leaves this machine)
     try:
-        tool('--survey', 's10', '--name', 'ORPHAN-2', '--yes', '--confirm-count', '1')
+        tool('--survey', 's10', '--name', 'ORPHAN-2', '--delete', '--yes', '--confirm-count', '1')
         refused = False
     except RuntimeError as e:
         refused = 'PRODUCTION' in str(e)

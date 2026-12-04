@@ -194,7 +194,7 @@ Why it is built the way it is:
 | `database_setup/databaseHardReset.*`, `DELETE-deleteAllTables.sql` | **destructive** reset tools | only on a test database you own (§14) |
 | `db_4MOST_tasks/sync_ostd.py` | OSTD id sync flow | |
 | `host_tools/tides_host_matching/` | host matching (**separate git repo**, submodule) | §9 |
-| `qmost_db_utils/` | `remove_4most_targets.py`: delete/deactivate test targets in 4MOST | after a test (§12.12) |
+| `qmost_db_utils/` | `remove_4most_targets.py`: deactivate (or, testing period only, delete) targets in 4MOST | after a test, or to correct a mistake (§12.12) |
 | `selection_functions/Lasair-LSST-query-dev.sql` | **copy** of the Lasair LSST filter (the live one is on Lasair) | keep in step with Lasair (§10.2) |
 | `testing/` | mock streams, in-memory fake 4MOST, integration tests | §13 |
 | `prefect.yaml`, `Dockerfile` | Prefect deployments `spo_4most-ingest` and `spo_4most-ostd-sync`: image (pinned base, tagged with the commit), schedules, job variables | deploying, scheduling (§11.2) |
@@ -1013,12 +1013,13 @@ COMMIT;
 - Make sure only one ingest is running (the lock guarantees it).
 
 ### 12.12 Cleaning up after a test (`qmost_db_utils/remove_4most_targets.py`)
-- Deletes test targets from 4MOST (only possible **before** OSTD ingests them), or sets `is_active=false` on ingested ones (`--deactivate-ingested`).
+- **Deactivates by default** (`is_active=false`). That is the only clean-up once OSTD is switched on. A production mistake, such as a true duplicate or two targets at one position that should have been linked, is deactivated, never deleted.
+- **`--delete`** deletes instead. Use it **only in the testing period**, while OSTD is switched off; 4MOST refuses it anyway for targets OSTD has ingested.
 - **One survey at a time, with its own key** (`--survey s10|s16`). Only that survey's subsurveys can be selected; survey 15's `source` never.
 - **Criteria are ANDed**, and at least one is needed: pk, name, subsurvey, active, ingested, submission time, cone, raw filter, "created by our flow since T", or a condition on our own table.
 - **Every criterion is re-checked locally** on what 4MOST returns.
 - **It only prints unless you give `--yes`**, and then you type the number of targets.
-- **Every call is logged**, the local row is cleared, and a `4most_deleted` event is written.
+- **Every call is logged.** After a deactivation the local row gets `active=false` and a `deactivated` event. After a delete the row's 4MOST ids are cleared and a `4most_deleted` event is written.
 - Full reference and examples: `qmost_db_utils/README.md`. It replaced `query_tides_db.py` and `cleanup_by_date.py` (2026-12).
 
 ### 12.13 Updating `submit_transients.py` from 4MOST
@@ -1125,11 +1126,10 @@ From the October 2026 review (the full report is in the maintainer's notes, `imp
 5. What do `t_exp_b/s = 4300` vs `t_exp_d/g = 38` mean?
 6. Is survey 5 (`S_test`) usable for our development?
 
-**Open questions for 4MOST on linked targets (§8.7)** (asked 2026-12; neither blocks go-live)
-3. Does 4FS_WI/OSTD check the linked target: its position, or which surveys may link? In particular, is a `linked_targ_id` accepted when it points at a target posted with **another survey's key** (S16 → S10, S10 → S16)? If the linked id is unknown, is the POST rejected, or is the target ingested unlinked?
-7. Before OSTD is switched on, can we DELETE any of our own targets, including one another survey's target links to? Does the linked one then fail to ingest, or ingest unlinked? Is there a date after which DELETE stops working?
+**Questions for 4MOST on linked targets (§8.7): all answered (2026-12).** Not asked, and not blocking: whether OSTD checks a linked target's position, and what happens to an unknown `linked_targ_id`. `check_linked_objects()` (§8.5) catches a bad link either way.
+- 3: linked targets work across surveys (an S16 target may link to an S10 one, and the other way round), each sent with its own survey's key.
+- 7: DELETE is only for the testing period, while OSTD is switched off. Once OSTD is on, we do not delete. A production mistake (a true duplicate with all fields identical, or two targets at the same position that should have been linked) is **deactivated** instead. `remove_4most_targets.py` deactivates by default, and deletes only with `--delete` (§12.12).
 
-Answered (2026-12):
 - 1: `linked_targ_id` is the 4FS_WI primary key (our `pk_4most`), not `ostd_targ_id` (Jake, 2026-12-04).
 - 2: there is no key that covers all surveys; TiDES holds both the S10 and the S16 key. Whether a link across the two keys is accepted is now part of 3.
 - 4: yes, a target may link to an inactive target, and to one that is itself linked.

@@ -2,8 +2,14 @@
 """
 remove_4most_targets.py
 
-Clean up 4MOST targets after a test: DELETE them from the 4FS_WI API (only possible BEFORE OpSys
-ingests them into OSTD), or set is_active=false on ones that are already ingested.
+Clean up 4MOST targets that should not be there.
+
+Policy (4MOST / TiDES, 2026-12):
+  - DEFAULT: deactivate (PATCH is_active=false). This is the only clean-up once OSTD is switched on:
+    a mistake in production, e.g. a true duplicate (all fields identical) or two targets at the same
+    position that should have been linked, is deactivated, never deleted;
+  - --delete: DELETE from the 4FS_WI API. ONLY during the testing period, while OSTD is switched off
+    (4FS_WI refuses it anyway once OpSys have ingested a target).
 
 Safe by default:
   - one survey at a time, with that survey's own 4FS_WI key (--survey s10 | s16), and only its own
@@ -19,9 +25,10 @@ Safe by default:
 
 Examples (from the repo root):
   python qmost_db_utils/remove_4most_targets.py --survey s10 --submitted-after 2026-12-04T10:00
-  python qmost_db_utils/remove_4most_targets.py --survey s16 --name-startswith TEST- --yes
-  python qmost_db_utils/remove_4most_targets.py --survey s10 --since-log 2026-12-04T10:00 --ingested false --yes
-  python qmost_db_utils/remove_4most_targets.py --survey s10 --pk 123 124 --deactivate-ingested --yes
+  python qmost_db_utils/remove_4most_targets.py --survey s10 --pk 123 124 --yes                # deactivate
+  # testing period only (OSTD off):
+  python qmost_db_utils/remove_4most_targets.py --survey s16 --name-startswith TEST- --delete --yes
+  python qmost_db_utils/remove_4most_targets.py --survey s10 --since-log 2026-12-04T10:00 --delete --yes
 """
 
 import argparse
@@ -66,8 +73,9 @@ def parse_args(argv):
     sel.add_argument('--since-log', help="ISO time: every target our flow created since then (tides_4most_log)")
     sel.add_argument('--local-where', help="SQL condition on our own table (tides_master / s16.targets)")
     act = p.add_argument_group('action')
-    act.add_argument('--deactivate-ingested', action='store_true',
-                     help="PATCH is_active=false on targets OSTD already ingested (they cannot be deleted)")
+    act.add_argument('--delete', action='store_true',
+                     help="DELETE instead of deactivating. TESTING PERIOD ONLY (OSTD switched off); "
+                          "targets OSTD already ingested cannot be deleted")
     act.add_argument('--yes', action='store_true', help="do it (otherwise only print)")
     act.add_argument('--confirm-count', type=int, help="non-interactive confirmation: the number of targets")
     return p.parse_args(argv)
@@ -262,14 +270,12 @@ def main(argv=None, engine=None, confirm=input):
             pk = int(t['id'])
             row_id, linked_from = local_info(conn, outbox, pk)
             ingested = bool(t.get('date_ingested'))
-            if not ingested:
-                action = 'DELETE'
-            elif args.deactivate_ingested and t.get('is_active'):
+            if args.delete:
+                action = 'DELETE' if not ingested else 'none (ingested: cannot delete; run without --delete to deactivate)'
+            elif t.get('is_active'):
                 action = 'DEACTIVATE'
-            elif args.deactivate_ingested:
-                action = 'none (already inactive)'
             else:
-                action = 'none (ingested: use --deactivate-ingested)'
+                action = 'none (already inactive)'
             lf = ", ".join(f"{s} {i}" for s, i, _ in linked_from) or "-"
             print(f"{pk:>8}  {str(t.get('name'))[:22]:<22} {t.get('subsurvey'):<10} {str(t.get('is_active')):<6} "
                   f"{str(ingested):<8} {str(row_id or '-'):>8}  {str(t.get('linked_targ_id') or '-'):>9}  {lf:<18} {action}")
@@ -285,6 +291,9 @@ def main(argv=None, engine=None, confirm=input):
         if not args.yes:
             print("Nothing changed (no --yes).")
             return 0
+        if args.delete:
+            print("--delete: only for the testing period, while OSTD is switched off. "
+                  "Once OSTD is on, deactivate instead (run without --delete).")
 
         # 4. Confirm, then do it
         answer = args.confirm_count if args.confirm_count is not None else confirm(
