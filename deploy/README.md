@@ -78,7 +78,7 @@ Then follow the set-up below from step 1.
    3. `migrate.sh`;
    4. `psql -f roles.sql`;
    5. create the logins (instructions at the top of `roles.sql`).
-8. **Flow settings.** Write `/etc/tides/spo_4most.env` (640 root:docker; template `../.env.example`): `TIDES_ENV=production`, `FOURMOST_MODE=dry_run` first, the `tides_ingest` login, and a fixed `LASAIR_LSST_GROUP_ID`. S16's 4FS_WI key (`FOURMOST_S16_*`, survey 46) goes **only** in this file, once S16 has handed it over; until then S16 targets stay pending.
+8. **Flow settings.** Write `/etc/tides/spo_4most.env` (640 root:docker; template `../.env.example`): `TIDES_ENV=production`, `FOURMOST_MODE=dry_run` first, the `tides_ingest` login, and a fixed `LASAIR_LSST_GROUP_ID`. S16's 4FS_WI key (`FOURMOST_S16_*`, survey 46; a separate key, as 4FS_WI has none that covers all surveys) goes **only** in this file; until it is there, S16 targets stay pending.
 9. **Deploy.** `echo TIDES_ENV_FILE=/etc/tides/spo_4most.env > /etc/tides/deploy.env` (640 root:docker), then `cd /opt/tides/tides-ingest && deploy/deploy.sh`. Trigger a first run with `prefect deployment run 'tides-ingest/spo_4most-ingest'`.
 10. **Alerts.** `TIDES_ALERT_WEBHOOK_URL=… python automations/create_automations.py` (with `worker.env` loaded).
 11. **Backups.**

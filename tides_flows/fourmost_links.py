@@ -29,6 +29,10 @@ ASSUMPTION, NOT YET CONFIRMED BY 4MOST (Chris, 2026-12-04): linked_targ_id takes
 link_value() to use ostd_targ_id and make link_decision() wait until the partner has one.
 check_linked_objects() is the safety net: after OSTD ingestion both targets of a correct link
 share one ostd_u_obj_id.
+
+CONFIRMED BY 4MOST (2026-12): a target may be linked to an inactive target or to one that is itself
+linked (link_decision links to any partner with a pk_4most, active or not), and the two targets stay
+independent for is_active and mag PATCHes.
 """
 
 import pandas as pd

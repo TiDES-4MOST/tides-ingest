@@ -285,6 +285,27 @@ def main():
     check(s10(conn, n)['pk_4most'] is not None, "S10 row sent")
     check(s16(conn, p)['pk_4most'] is None, "S16 row not sent (401)")
 
+    print("\n[L] Linking to an inactive target, and to one that is itself linked (both allowed: 4MOST, 2026-12)")
+    q = add_s16(conn, 90.0, -10.0, 'S16-L1')
+    run(engine)
+    conn.execute(text("UPDATE s16.targets SET active = FALSE, sync_pending = TRUE WHERE s16_target_id = :i"), {'i': q})
+    conn.commit()
+    run(engine)
+    check(fake.targets[s16(conn, q)['pk_4most']]['is_active'] is False, "S16 target switched off in 4MOST")
+    r = add_s10(conn, 90.0, -10.0 + 0.4 * ARCSEC)
+    run(engine)
+    check(s10(conn, r)['linked_targ_id'] == s16(conn, q)['pk_4most'], "new S10 target linked to the inactive S16 one")
+    check(fake.targets[s16(conn, q)['pk_4most']]['is_active'] is False, "linking did not switch the S16 one back on")
+    s_ = add_s10(conn, 95.0, -10.0)
+    run(engine)
+    t_ = add_s16(conn, 95.0, -10.0, 'S16-L2')
+    run(engine)
+    u_ = add_s10(conn, 95.0, -10.0 + 0.4 * ARCSEC)
+    run(engine)
+    check(s16(conn, t_)['linked_targ_id'] == s10(conn, s_)['pk_4most'], "S16 target linked to the first S10 one")
+    check(s10(conn, u_)['linked_targ_id'] == s16(conn, t_)['pk_4most'],
+          "second S10 target linked to the S16 one (itself linked)")
+
     print("\n[J] OSTD ingestion: ids synced exactly (64-bit), linked pairs share one object")
     run(engine)
     fake.ingest()
@@ -296,6 +317,9 @@ def main():
           f"ostd_u_obj_id stored exactly ({ra_['u_obj']})")
     check(ra_['u_obj'] == rb['u_obj'] and ra_['ostd_targ_id'] != rb['ostd_targ_id'],
           "linked pair: same object, two targets")
+    check(s10(conn, r)['u_obj'] == s16(conn, q)['u_obj'], "link to an inactive target: same object")
+    check(len({s10(conn, s_)['u_obj'], s16(conn, t_)['u_obj'], s10(conn, u_)['u_obj']}) == 1,
+          "chain of links S10 <- S16 <- S10: one object")
     mism = fourmost_links.check_linked_objects(conn)
     check(len(mism) == 1 and int(mism.iloc[0]['tides_id']) == d, "the wrong link is reported as link_mismatch")
     check(len(fourmost_links.check_linked_objects(conn)) == 0, "a mismatch is reported once")
