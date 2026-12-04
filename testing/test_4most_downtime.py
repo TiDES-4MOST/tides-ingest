@@ -25,6 +25,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__f
 import tides_controller
 import fourmost_sync
 import fake_4most
+import test_db
 
 def run_test():
     load_dotenv()
@@ -103,12 +104,14 @@ def run_test():
                     conn.execute(sqlalchemy.text(sql_commands))
             conn.commit()
             print("Full schema initialized successfully.")
-            
+    test_db.apply_missing_migrations(engine)   # e.g. a test database created before migration 005
+
     print("Resetting database (truncating tides_master)...")
     with engine.connect() as conn:
         conn.execute(sqlalchemy.text("TRUNCATE tides_master RESTART IDENTITY CASCADE;"))
         conn.execute(sqlalchemy.text("TRUNCATE survey_nights, tides_4most_log;"))
         conn.execute(sqlalchemy.text("ALTER SEQUENCE tides_seq RESTART WITH 0;"))
+        conn.execute(sqlalchemy.text("TRUNCATE s16.events, s16.targets, s16.uploads RESTART IDENTITY CASCADE;"))
         conn.commit()
     print("Database cleared!")
 
@@ -162,7 +165,7 @@ def run_test():
         fail("some transients are still pending or have no 4MOST id")
     if len(fake.targets) != 3:
         fail(f"duplicates were created in 4MOST: {len(fake.targets)} targets for 3 transients")
-    if any('fake4most.local' not in url for _, url in fake.calls):
+    if any('fake4most.local' not in call[1] for call in fake.calls):
         fail("a request was addressed to something other than the fake 4MOST")
 
     print("\nINTEGRATION TEST PASSED: downtime, lost responses and recovery work, with no duplicates.")

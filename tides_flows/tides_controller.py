@@ -110,9 +110,13 @@ def ingest_report(tableNewTransients, tableUpdatedTransients, tableDeactivatedTr
     # The artifact is stored in the Prefect database every run: keep it small (the first rows + counts).
     markdown_report += (f"New: {count(tableNewTransients)}, updated: {count(tableUpdatedTransients)}, "
                         f"deactivated: {count(tableDeactivatedTransients)} (at most {REPORT_MAX_ROWS} rows shown per table)\n\n")
-    markdown_report += generate_section("New Transients", tableNewTransients, ['tides_id','pk_4most','name','ra','dec'])
-    markdown_report += generate_section("Updated Transients", tableUpdatedTransients)
-    markdown_report += generate_section("Deactivated Transients", tableDeactivatedTransients)
+    # Fixed columns: no 64-bit OSTD ids (a DataFrame with NULLs would show them rounded as floats).
+    markdown_report += generate_section("New Transients", tableNewTransients,
+                                        ['tides_id', 'pk_4most', 'linked_targ_id', 'name', 'ra', 'dec'])
+    markdown_report += generate_section("Updated Transients", tableUpdatedTransients,
+                                        ['tides_id', 'pk_4most', 'name', 'active'])
+    markdown_report += generate_section("Deactivated Transients", tableDeactivatedTransients,
+                                        ['tides_id', 'pk_4most', 'name', 'active'])
 
     # If report is empty (besides header and counts), mention it
     if len(markdown_report.split('\n')) <= 6:

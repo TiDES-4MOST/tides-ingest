@@ -109,20 +109,28 @@ def latest_detection(latest_mags, latest_mjd):
     return best
 
 
-def build_transient_payload(row, survey_id):
-    """
-    The POST payload for one tides_master row (dict-like).
-    Returns (payload, None) or (None, reason_it_cannot_be_submitted).
-    """
-    ra, dec = row.get('ra'), row.get('dec')
+def checked_position(ra, dec):
+    """(ra, dec, None) inside 4MOST's limits, or (None, None, reason)."""
     if not (is_number(ra) and is_number(dec)):
-        return None, 'ra/dec missing or not finite'
+        return None, None, 'ra/dec missing or not finite'
     ra = min(float(ra) % 360.0, RA_MAX)
     dec = float(dec)
     if dec > DEC_MAX:
-        return None, f'dec {dec:.5f} is north of +40 (4MOST limit)'
+        return None, None, f'dec {dec:.5f} is north of +40 (4MOST limit)'
     if dec < DEC_MIN:
-        return None, f'dec {dec:.8f} is below the 4MOST limit'
+        return None, None, f'dec {dec:.8f} is below the 4MOST limit'
+    return ra, dec, None
+
+
+def build_transient_payload(row, survey_id, linked_targ_id=None):
+    """
+    The POST payload for one tides_master row (dict-like).
+    linked_targ_id: the other survey's target for the same object (see fourmost_links.py), or None.
+    Returns (payload, None) or (None, reason_it_cannot_be_submitted).
+    """
+    ra, dec, reason = checked_position(row.get('ra'), row.get('dec'))
+    if reason:
+        return None, reason
     detection = latest_detection(row.get('latest_mags'), row.get('latest_mjd'))
     if detection is None:
         return None, 'no valid detection magnitude (4MOST needs MAG in [3, 50] with a known band)'
@@ -138,6 +146,58 @@ def build_transient_payload(row, survey_id):
         "mag_type": MAG_TYPE_FOR_BAND[band],
         "is_active": True,
     })
+    if linked_targ_id is not None:          # only sent when set: NULL is 4MOST's default
+        payload["linked_targ_id"] = int(linked_targ_id)
+    return payload, None
+
+
+# ---------------------------------------------------------------- S16
+
+# The 4MOST transient fields an S16 upload may set (from the 4FS_WI target format). Anything
+# else in the upload (e.g. s16_object_id) is kept in s16.targets but never sent.
+S16_FIELDS = {
+    "pmra", "pmdec", "epoch", "parallax", "resolution", "cadence", "template", "ruleset",
+    "redshift_estimate", "redshift_error", "extent_flag", "extent_parameter", "extent_index",
+    "mag", "mag_err", "mag_type", "reddening", "date_earliest", "date_latest",
+    "t_exp_d", "t_exp_g", "t_exp_b", "t_exp_s", "template_redshift",
+    "cal_mag_blue", "cal_mag_green", "cal_mag_red", "cal_mag_err_blue", "cal_mag_err_green",
+    "cal_mag_err_red", "cal_mag_id_blue", "cal_mag_id_green", "cal_mag_id_red",
+    "classification", "completeness",
+}
+S16_SUBSURVEY = "s16"
+S16_REQUIRED = ("template", "ruleset", "mag", "mag_type")
+
+
+def build_s16_payload(row, survey_id, linked_targ_id=None):
+    """
+    The POST payload for one s16.targets row (dict-like): S16's own upload fields, with the
+    fields TiDES is responsible for forced (survey id, subsurvey, name, position, is_active).
+    S16 chooses template, ruleset, cadence, exposure times etc.; we only check what 4MOST would
+    certainly refuse. Returns (payload, None) or (None, reason_it_cannot_be_submitted).
+    """
+    ra, dec, reason = checked_position(row.get('ra'), row.get('dec'))
+    if reason:
+        return None, reason
+    params = _as_dict(row.get('raw_upload_params'))
+    missing = [f for f in S16_REQUIRED if params.get(f) in (None, '')]
+    if missing:
+        return None, f'missing {", ".join(missing)} (needed by 4MOST)'
+    if not (is_number(params['mag']) and MAG_MIN <= float(params['mag']) <= MAG_MAX):
+        return None, f'mag {params["mag"]!r} is not in [3, 50]'
+    if not row.get('name'):
+        return None, 'no name'
+
+    payload = {k: v for k, v in params.items() if k in S16_FIELDS and v is not None}
+    payload.update({
+        "uploadedfor_survey_id": int(survey_id),
+        "subsurvey": S16_SUBSURVEY,
+        "name": str(row['name']),
+        "ra": ra,
+        "dec": dec,
+        "is_active": True,
+    })
+    if linked_targ_id is not None:
+        payload["linked_targ_id"] = int(linked_targ_id)
     return payload, None
 
 

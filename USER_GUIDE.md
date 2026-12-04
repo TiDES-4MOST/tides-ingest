@@ -111,7 +111,8 @@ Why it is built the way it is:
 | **Ingest flow** | `tides_flows/tides_controller.py` → `run_target_workflow` | Prefect flow `tides-ingest` (deployment `spo_4most-ingest`, hourly) | Lasair Kafka; `tides_master` | all `tides_*` tables; 4MOST (POST/PATCH) |
 | Survey plugins | `tides_flows/tides_lsst.py`, `tides_flows/tides_ztf.py` | called by the flow | Kafka | nothing (return a DataFrame) |
 | Kafka helpers | `tides_flows/stream_utils.py` | library | Kafka | Kafka offsets (commit) |
-| 4MOST outbox | `tides_flows/fourmost_sync.py` | called by the flow | `tides_master` | 4MOST; `tides_master`; `tides_4most_log`; `tides_events` |
+| 4MOST outbox | `tides_flows/fourmost_sync.py` | called by the flow | `tides_master`, `s16.targets` | 4MOST; `tides_master`; `tides_4most_log`; `tides_events`, `s16.events` |
+| S10↔S16 linking | `tides_flows/fourmost_links.py` | called by the outbox and `sync_ostd` | `tides_master`, `s16.targets` | `link_mismatch` events (§8.7) |
 | 4MOST payload rules | `tides_flows/fourmost_payload.py` | library (pure functions) | – | – |
 | 4MOST API client | `tides_flows/submit_transients.py` | library + CLI | 4MOST | 4MOST |
 | Provenance helpers | `tides_flows/provenance.py` | library | – | `tides_events`, `tides_4most_log` |
@@ -119,7 +120,7 @@ Why it is built the way it is:
 | **Host matching** | `host_tools/tides_host_matching/tides_match_gal_local.py` → `match_galaxies_flow` (git submodule) | Prefect flow / script | `tides_master`; Lasair Sherlock API | `tides_host*`; 4MOST (currently blocked, §9) |
 | SQL steps | `sql_tasks/*.sql` | executed by the flow | | |
 | Schema | `database_setup/*.sql`, `database_setup/migrations/*.sql` | `setupDB.sh`, `migrate.sh` | | |
-| Admin tools | `qmost_db_utils/*.py` | CLI, by hand | `tides_master`, 4MOST | 4MOST (currently blocked, §12.12) |
+| Test clean-up | `qmost_db_utils/remove_4most_targets.py` | CLI, by hand | 4MOST, `tides_master`, `s16.targets` | 4MOST (delete/deactivate, after confirmation); `tides_4most_log`; events (§12.12) |
 
 ### 3.2 One ingest run, step by step
 
@@ -193,7 +194,7 @@ Why it is built the way it is:
 | `database_setup/databaseHardReset.*`, `DELETE-deleteAllTables.sql` | **destructive** reset tools | only on a test database you own (§14) |
 | `db_4MOST_tasks/sync_ostd.py` | OSTD id sync flow | |
 | `host_tools/tides_host_matching/` | host matching (**separate git repo**, submodule) | §9 |
-| `qmost_db_utils/` | admin CLIs to deactivate/delete 4MOST targets | rarely; currently blocked (§12.12) |
+| `qmost_db_utils/` | `remove_4most_targets.py`: delete/deactivate test targets in 4MOST | after a test (§12.12) |
 | `selection_functions/Lasair-LSST-query-dev.sql` | **copy** of the Lasair LSST filter (the live one is on Lasair) | keep in step with Lasair (§10.2) |
 | `testing/` | mock streams, in-memory fake 4MOST, integration tests | §13 |
 | `prefect.yaml`, `Dockerfile` | Prefect deployments `spo_4most-ingest` and `spo_4most-ostd-sync`: image (pinned base, tagged with the commit), schedules, job variables | deploying, scheduling (§11.2) |
@@ -324,7 +325,7 @@ All writes go through `submit_transients.create/update/delete_transient`. These 
 | `live` | any | another host (a test server or a fake) | Sends. |
 | (any) with `test_mode=True` | | | `live` is downgraded to `dry_run`. Test mode never writes. |
 
-Code that never calls `configure_from_env()` has writes switched **off** (`WRITES_ALLOWED = False`). Today that means the host flow and `qmost_db_utils` (§9, §12.12). The `submit_transients.py` CLI switches writes on when a human types `--create/--update/--delete`. Even then, the production host still needs `TIDES_ENV=production`.
+Code that never calls `configure_from_env()` has writes switched **off** (`WRITES_ALLOWED = False`). Today that means the host flow (§9). The `submit_transients.py` CLI and `qmost_db_utils/remove_4most_targets.py` (after a typed confirmation, §12.12) switches writes on when a human types `--create/--update/--delete`. Even then, the production host still needs `TIDES_ENV=production`.
 
 ---
 
@@ -457,21 +458,23 @@ Why it is done this way:
 
 ### 7.10 4MOST sync (`fourmost_sync.sync_pending_to_4most`)
 
-After deactivation, every run works through the outbox in five steps. All of them use `FourmostClient`, which logs every request to `tides_4most_log`.
+After deactivation, every run works through **two outboxes**: first S10 (`tides_master`, survey 15, subsurvey `tides-sn`), then S16 (`s16.targets`, survey 46, subsurvey `s16`; see §8.7). Each uses its own 4FS_WI key and its own `FourmostClient`, which logs every request to `tides_4most_log` (with `survey_id`, the survey whose key made it). Without an S16 key (`FOURMOST_S16_*`) the S16 steps are skipped and its rows stay pending. Each outbox goes through these steps (step 5 is S10 only):
 
-1. **Reconcile `ambiguous` rows** (live mode only). For each, `GET ?name=<name>&subsurvey=tides-sn`:
+1. **Reconcile `ambiguous` rows** (live mode only). For each, `GET ?name=<name>&subsurvey=<its subsurvey>`:
    - not found → clear the state, so step 3 POSTs again;
    - exactly one found, within 1″ → **adopt** its id;
    - several found, or one at the wrong position → `conflict`, for a human.
 2. **Clear inactive, never-registered rows.** Nothing to tell 4MOST, so `sync_pending = FALSE`.
 3. **POST new active targets**, in batches of 50.
-   - Each payload is built by `fourmost_payload.build_transient_payload`. Rows that can't be submitted (dec > +40, no valid magnitude) become `not_submittable`, and are re-checked every run.
+   - **Linking first** (`fourmost_links`, §8.7): the row is matched to the other survey's row within 1″. It is sent with `linked_targ_id`, waits a run (`waiting_link`), or is sent unlinked.
+   - Each payload is built by `fourmost_payload.build_transient_payload` (S10) or `build_s16_payload` (S16). Rows that can't be submitted (dec > +40, no valid magnitude) become `not_submittable`, and are re-checked every run.
+   - A client refuses, before sending, a payload whose `uploadedfor_survey_id` isn't its own survey.
    - **Write-ahead:** rows are marked `ambiguous` and committed *before* the POST. A crash or timeout therefore can never lead to a blind re-POST.
    - If 4MOST rejects a batch (4xx), its items are retried **one by one**, so one bad row can't block 49 good ones.
 4. **PATCH `is_active`** for rows whose active flag changed. Success requires HTTP 2xx, a JSON body, and the body **echoing** the requested value.
 5. **Milestone magnitudes:** PATCH `mag` + `mag_type` when an active target has brightened past 18/17/16/15 since what 4MOST has (`mag_4most`) (§8.4).
 
-After 3 consecutive network or server failures the client stops for this run (circuit breaker), and everything stays pending.
+After 3 consecutive network or server failures a client stops for this run (circuit breaker), and everything stays pending. The breaker is per key: an expired S16 token doesn't stop S10.
 
 **Outcome of each request:**
 
@@ -489,6 +492,7 @@ After 3 consecutive network or server failures the client stops for this run (ci
 |---|---|---|
 | `NULL` | normal | – |
 | `ambiguous` | a POST's outcome is unknown | automatic (step 1) |
+| `waiting_link` | the other survey's row for this object is about to get a 4MOST id; this row waits so it can be sent linked (normally one run) | automatic (§8.7) |
 | `failed` | 4MOST rejected the row, or answered something unexpected | human: read `sync_last_error`, fix, set `sync_state = NULL` |
 | `conflict` | name lookup found several targets, or one at another position | human: look in 4MOST |
 | `not_submittable` | our payload builder refused it (reason in `sync_last_error`) | automatic re-check every run; usually permanent (e.g. dec > +40) |
@@ -584,18 +588,59 @@ Source: `https://4most.mpe.mpg.de/static/manual/Target_catalog_format_specificat
 ### 8.5 OSTD ingestion and `sync_ostd`
 
 4MOST periodically ingests targets into the OSTD. `db_4MOST_tasks/sync_ostd.py` (`sync_ostd_flow(force_full_sync=False)`):
-1. Reads `MAX(date_ingested)` from `tides_master` and goes back 3 days (`RESCAN_DAYS`), so that a target adopted late (after an `ambiguous` POST) is not skipped. The update is idempotent. On the first run it starts from `2026-08-01`.
+It runs once per survey, each with its own key: S10 (`subsurvey=tides-sn` → `tides_master`), then S16 (`subsurvey=s16` → `s16.targets`, only if `FOURMOST_S16_*` is set).
+1. Reads `MAX(date_ingested)` from the table and goes back 3 days (`RESCAN_DAYS`), so that a target adopted late (after an `ambiguous` POST) is not skipped. The update is idempotent. On the first run it starts from `2026-08-01`.
 2. Fetches `?date_ingested__gt=…&subsurvey=tides-sn`, following pagination.
-3. Writes `ostd_targ_id`, `ostd_u_obj_id` and `date_ingested` by `pk_4most`.
+3. Writes `ostd_targ_id`, `ostd_u_obj_id` and `date_ingested` by `pk_4most`. The API sends `ostd_u_obj_id` (64-bit) **as a string**; every id goes through `int()`, never a float.
+4. Checks every linked S10/S16 pair (`fourmost_links.check_linked_objects`): both must have the same `ostd_u_obj_id`. A pair that doesn't gets one `link_mismatch` event on each side, and a `!!! LINK MISMATCH` line in the log.
 
 It only **reads** from 4MOST. It takes the same run lock as the ingest flow, and deliberately does **not** touch `updated`. It has a 30-min timeout and a page cap. It is deployed as `tides-ostd-sync/spo_4most-ostd-sync`, daily at 16:30 UTC, after OpSys's ingestion at about 15:00 German local time (§11.2).
 
 ### 8.6 Rules of the road with 4MOST
 
 - **Never** POST/PATCH/DELETE to production from a laptop, a test, or a notebook. Use `FOURMOST_MODE=off/dry_run` or the in-memory fake (`testing/fake_4most.py`).
-- **Never** act on targets whose subsurvey isn't `tides-sn` or `tides-host`. Survey 15 is shared.
+- **Never** act on targets whose subsurvey isn't `tides-sn` or `tides-host` (S10 key) or `s16` (S16 key). Survey 15 is shared.
+- Each programme's targets only with its own key (§8.7).
 - Targets already ingested into the OSTD can't be deleted, only switched off (`is_active=false`).
 - Survey id 5 (`S_test`) exists on 4MOST for testing. Ask 4MOST before using it.
+
+### 8.7 S16 targets and linked targets
+
+**Why.** 4MOST OpSys want **every** S16 submission sent to 4MOST, even when S10 already has the object, and the other way round. The 4FS_WI API has a `linked_targ_id` field (integer). A new target with it set becomes a new *target* that reuses the linked target's *object*: same IAU name, same `ostd_u_obj_id`, same properties.
+
+**Who sends what.**
+- The S16 portal (repo `tides_external_ingest`) only writes uploads into the schema `s16` of this database, as role `s16_portal`, which can't see `public`.
+- tides-ingest sends `s16.targets` to 4MOST in the same hourly run, straight after S10, with **S16's own 4FS_WI key** (survey 46, subsurvey `s16`).
+- Each 4FS_WI key only sees its own survey's targets. So every request for a row goes through that survey's key: POST, reconcile GET, PATCH, `sync_ostd` and the clean-up tool.
+- S16 sees its status in the portal: `PENDING` → `SUBMITTED` (`pk_4most`, plus `linked_targ_id` if linked) → `INGESTED` (OSTD ids, after the daily `sync_ostd`).
+
+**The linking rule** (`tides_flows/fourmost_links.py`, the only place to change it). When a row of either survey is about to be POSTed, take the other survey's closest row within 1″ (preferring one with a 4MOST id):
+
+| Partner | Action |
+|---|---|
+| has a `pk_4most` | send `linked_targ_id` = the partner's `pk_4most` (`link_value`) |
+| POST outcome unknown (`ambiguous`) | wait (`waiting_link`): resolved next run |
+| S10 partner still pending, and this is an S16 row | wait: S10 goes first in every run, so normally linked in the same run |
+| failed, not submittable, inactive and never sent, or none | send unlinked |
+
+S10 never waits for a *pending* S16 row. If it did, two new rows could wait for each other for ever.
+
+After linking, the two targets are **independent**: S10's `is_active` and magnitude PATCHes never touch S16's target, and S16's never touch S10's. `linked_targ_id` records what we sent. A correct link shows up after OSTD ingestion as the same `ostd_u_obj_id` on both rows (§8.5).
+
+**Not yet confirmed by 4MOST (2026-12-04).** We send the partner's **4FS_WI id** (`pk_4most`), which we get immediately. Jake's announcement says the field has "the same format as the ostd_targ_id". If 4MOST answers that it must be the OSTD `targ_id`:
+- change `link_value()` to `ostd_targ_id`;
+- make `link_decision()` wait until the partner has one;
+- run `sync_ostd` hourly.
+
+Until that is confirmed, don't go live with S16. Questions for 4MOST: §15.
+
+**Tables** (migration 005):
+- `s16.uploads`, `s16.targets` (the S16 outbox), `s16.events`;
+- the portal's `s16.users`, `s16.sessions` and `s16.api_keys`;
+- `tides_master.linked_targ_id`;
+- `tides_4most_log.s16_target_ids` and `survey_id`.
+
+**Roles:** `database_setup/roles.sql`.
 
 ---
 
@@ -968,15 +1013,19 @@ COMMIT;
 - Automatic. The first object inserted in a new year (by the database server's date) gets `TiDESyyaaa`.
 - Make sure only one ingest is running (the lock guarantees it).
 
-### 12.12 Using `qmost_db_utils`
-- `query_tides_db.py` and `cleanup_by_date.py` deactivate or delete targets on 4MOST.
-- After the 2026-10 patch their **write actions refuse to run**: they don't switch on `WRITES_ALLOWED`. `--dry-run` still works.
-- This is intentional until their dangerous defaults are fixed (§15 U1): `--where` defaults to `active = True`, there's no subsurvey filter on a **shared** survey, and there's no confirmation.
+### 12.12 Cleaning up after a test (`qmost_db_utils/remove_4most_targets.py`)
+- Deletes test targets from 4MOST (only possible **before** OSTD ingests them), or sets `is_active=false` on ingested ones (`--deactivate-ingested`).
+- **One survey at a time, with its own key** (`--survey s10|s16`). Only that survey's subsurveys can be selected; survey 15's `source` never.
+- **Criteria are ANDed**, and at least one is needed: pk, name, subsurvey, active, ingested, submission time, cone, raw filter, "created by our flow since T", or a condition on our own table.
+- **Every criterion is re-checked locally** on what 4MOST returns.
+- **It only prints unless you give `--yes`**, and then you type the number of targets.
+- **Every call is logged**, the local row is cleared, and a `4most_deleted` event is written.
+- Full reference and examples: `qmost_db_utils/README.md`. It replaced `query_tides_db.py` and `cleanup_by_date.py` (2026-12).
 
 ### 12.13 Updating `submit_transients.py` from 4MOST
-1. Save the TiDES block: `WRITES_ALLOWED`, `PRODUCTION_HOST`, `FOURMOST_SURVEY_ID`, `check_writes_allowed`, `configure_from_env`. Also note the `check_writes_allowed(url)` calls in create/update/delete, the 2xx `status_ok` line, and `WRITES_ALLOWED = True` in the CLI write actions.
+1. Save the TiDES block: `WRITES_ALLOWED`, `PRODUCTION_HOST`, `FOURMOST_SURVEY_ID`, `check_writes_allowed`, `credentials`, `SurveyKey`, `survey_keys_from_env`, `configure_from_env`. Also note the `creds=None` argument of `get_list`, `create_transient`, `update_transient` and `delete_transient`, and their `username, password, token = credentials(creds)` line. Also note the `check_writes_allowed(url)` calls in create/update/delete, the 2xx `status_ok` line, and `WRITES_ALLOWED = True` in the CLI write actions.
 2. Replace the file with 4MOST's new version, then re-apply the block (`git diff` shows it clearly).
-3. Run `python testing/test_4most_downtime.py`.
+3. Run `python testing/test_4most_downtime.py` and `python testing/test_linked_targets.py`.
 
 ### 12.14 Upgrading dependencies
 - Change a pin in `requirements.txt` and run §13 locally.
@@ -996,6 +1045,7 @@ COMMIT;
 |---|---|---|---|
 | Mock pipeline | `TIDES_DB_DATABASE=<test db> python -c "…run_target_workflow(test_mode=True)"` (§5 step 7) | a test DB with the schema | matching, the LSST+ZTF merge, events, survey clock, deactivation; never writes 4MOST |
 | 4MOST downtime | `python testing/test_4most_downtime.py` | `TIDES_TEST_DB_DATABASE` (local; name contains `test`; **truncated**) | down → `ambiguous` → recovery adopts targets by name; **no duplicates**; no request leaves the machine |
+| Linked targets, two keys, clean-up | `python testing/test_linked_targets.py` | `TIDES_TEST_DB_DATABASE` (as above; **truncated**, incl. `s16.*`) | S10↔S16 linking in both directions, waiting, independence of the two targets, one key per survey (wrong key refused, expired key isolated), OSTD ids exact above 2^53, `link_mismatch`, and the clean-up tool's selection, confirmation and production refusal |
 | Host matching | `python testing/test_host_matching.py` | test DB; **live Lasair Sherlock**; a valid Lasair token+endpoint (§9) | association, catalogue dedup, queue scenarios. 4MOST is faked |
 
 **Adding a case:** add rows to `testing/mock_streams.py`:
@@ -1003,7 +1053,14 @@ COMMIT;
 - use MJD dates in the **past** (the validator drops future dates);
 - expect deactivation if a mock object is more than `DEACTIVATE_AFTER_DAYS` *observing nights* older than the newest mock alert of its survey.
 
-**Testing against 4MOST behaviour:** use `testing/fake_4most.py`. After `fake = fake_4most.install()`, every request goes to an in-memory fake, and `fake.fail_mode = 'down' | 'lose_response' | None`. **Never** test against the real 4MOST.
+**Testing against 4MOST behaviour:** use `testing/fake_4most.py`. After `fake = fake_4most.install()`, every request goes to an in-memory fake:
+- `fake.fail_mode = 'down' | 'lose_response' | None`;
+- `fake.key_surveys = {'s10-token': 15, 's16-token': 46}` gives one key per survey, as in production;
+- `fake.forbidden_tokens` simulates an expired key;
+- `fake.ingest()` plays OSTD: 64-bit `ostd_u_obj_id` as a string, shared by linked targets, after which DELETE is refused;
+- `fake.ignore_filters` simulates filters the API ignores.
+
+**Never** test against the real 4MOST. Run the test scripts from the repo root (the SQL files are read relative to it).
 
 There are no pytest-collectable tests yet: the files are scripts.
 
@@ -1056,11 +1113,7 @@ From the October 2026 review (the full report is in the maintainer's notes, `imp
 - **H8** Should a host be held back while *another* transient in the same galaxy is active?
 
 **U: utilities**
-- **U1** `qmost_db_utils`:
-  - `--where` must become required (it defaults to `active = True`);
-  - always filter on subsurvey;
-  - dry-run by default, with `--confirm`;
-  - then enable writes behind `--confirm`.
+- **U1** `qmost_db_utils`: *fixed 2026-12* by `remove_4most_targets.py` (§12.12).
 
 **Docs and housekeeping**
 - `.env.example` and the old guides have been updated with this guide. Keep them in step.
@@ -1072,6 +1125,15 @@ From the October 2026 review (the full report is in the maintainer's notes, `imp
 4. Does the exposure-time calculator use `MAG`? Under the milestone-only policy, a faded target keeps its brightest reported magnitude.
 5. What do `t_exp_b/s = 4300` vs `t_exp_d/g = 38` mean?
 6. Is survey 5 (`S_test`) usable for our development?
+
+**Open questions for 4MOST on linked targets (§8.7); 1 and 2 block S16 go-live**
+1. Is `linked_targ_id` the 4FS_WI `id` returned by the POST (our `pk_4most`), as we assume, or the OSTD `ostd_targ_id`?
+2. Our S16 key can't see S10's targets (and vice versa). Does the API still accept a `linked_targ_id` that points at the other survey's target?
+3. Does OSTD check the linked target (position within some radius, which surveys may link)? If the linked id is unknown, is the POST rejected, or ingested unlinked?
+4. Can we link to an inactive target, or to one that is itself linked? (We assume yes.)
+5. Do the two targets stay independent for `is_active` and `mag` PATCHes? (We assume yes.)
+6. Are `id`, `ostd_targ_id` and `linked_targ_id` also returned as strings, or only `ostd_u_obj_id`?
+7. Before OSTD is switched on, can we DELETE any of our own targets, including one another survey's target links to? Does the linked one then fail to ingest, or ingest unlinked?
 
 ---
 

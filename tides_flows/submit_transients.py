@@ -307,6 +307,7 @@ import os
 import sys
 import logging, logging.handlers
 import argparse
+import dataclasses
 import time
 from timeit import default_timer as timer
 #import distutils.version
@@ -353,6 +354,57 @@ def check_writes_allowed(url):
         raise RuntimeError("4MOST writes are switched off (FOURMOST_MODE is not 'live'); nothing was sent.")
     if PRODUCTION_HOST in url and os.getenv("TIDES_ENV", "development").lower() != "production":
         raise RuntimeError(f"Refusing to write to the PRODUCTION 4MOST API ({url}) because TIDES_ENV is not 'production'.")
+
+def credentials(creds=None):
+    """
+    (username, password, token) for one request.
+
+    ``creds`` (a SurveyKey, or anything with .username/.password/.token) is how TiDES sends S10
+    and S16 requests with their own keys: each 4FS_WI key only sees its own survey's targets.
+    None means the module-wide USERNAME/PASSWORD/ACCESS_TOKEN (the CLI and older callers).
+    """
+    if creds is None:
+        return USERNAME, PASSWORD, ACCESS_TOKEN
+    return creds.username, creds.password, creds.token
+
+
+@dataclasses.dataclass(frozen=True)
+class SurveyKey:
+    """One programme's 4FS_WI key, and what it may write."""
+    name: str                     # 's10' | 's16'
+    survey_id: int                # uploadedfor_survey_id this key submits for
+    subsurveys: tuple             # the subsurveys TiDES manages with this key
+    username: str = None
+    password: str = None
+    token: str = None
+
+    @property
+    def has_credentials(self):
+        return bool(self.token) or bool(self.username and self.password)
+
+    def __repr__(self):           # never print secrets
+        return f"SurveyKey({self.name}, survey_id={self.survey_id}, credentials={'set' if self.has_credentials else 'MISSING'})"
+
+
+def survey_keys_from_env():
+    """
+    The S10 and S16 keys (call load_dotenv() first).
+
+      S10: FOURMOST_USERNAME / FOURMOST_PASSWORD / FOURMOST_ACCESS_TOKEN, FOURMOST_SURVEY_ID (15)
+      S16: FOURMOST_S16_USERNAME / FOURMOST_S16_PASSWORD / FOURMOST_S16_ACCESS_TOKEN,
+           FOURMOST_S16_SURVEY_ID (46)
+
+    A key without credentials is still returned (has_credentials False): callers skip it.
+    """
+    def env(name):
+        return os.getenv(name) or None
+    return {
+        's10': SurveyKey('s10', int(os.getenv("FOURMOST_SURVEY_ID", "15")), ('tides-sn', 'tides-host'),
+                         env("FOURMOST_USERNAME"), env("FOURMOST_PASSWORD"), env("FOURMOST_ACCESS_TOKEN")),
+        's16': SurveyKey('s16', int(os.getenv("FOURMOST_S16_SURVEY_ID", "46")), ('s16',),
+                         env("FOURMOST_S16_USERNAME"), env("FOURMOST_S16_PASSWORD"), env("FOURMOST_S16_ACCESS_TOKEN")),
+    }
+
 
 def configure_from_env(test_mode=False):
     """
@@ -664,7 +716,7 @@ def get_options(printout=True, timeout=15, return_mode="listdict"):
     )
     return check_request(request=r, caller="get_options()", printout=printout, return_mode=return_mode)
 
-def get_list(pk=None, flt=None, limit=None, timeout=15, return_mode="listdict"):
+def get_list(pk=None, flt=None, limit=None, timeout=15, return_mode="listdict", creds=None):
     """
     Returns a queried list of transients.
 
@@ -699,9 +751,7 @@ def get_list(pk=None, flt=None, limit=None, timeout=15, return_mode="listdict"):
     is available here: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status.
     """
     url = URL_SCHEMA
-    username = USERNAME
-    password = PASSWORD
-    token = ACCESS_TOKEN
+    username, password, token = credentials(creds)
     if pk is not None:
         url = "%s/%s/" % (url.rstrip("/"), pk)
     else:
@@ -723,7 +773,8 @@ def get_list(pk=None, flt=None, limit=None, timeout=15, return_mode="listdict"):
 def create_transient(data=None, printout=True,
                      no_single_quotes=False,
                      timeout=15,
-                     return_mode="listdict"):
+                     return_mode="listdict",
+                     creds=None):
     """
     Submits a new transient.
 
@@ -749,9 +800,7 @@ def create_transient(data=None, printout=True,
         the post-submission HTTP response
     """
     url = URL_SCHEMA
-    username = USERNAME
-    password = PASSWORD
-    token = ACCESS_TOKEN
+    username, password, token = credentials(creds)
     if data is None:
         data = modified_payload()
     elif isinstance(data, (dict, list)):
@@ -782,7 +831,8 @@ def update_transient(pk=None,
                      printout=True,
                      no_single_quotes=False,
                      timeout=15,
-                     return_mode="listdict"):
+                     return_mode="listdict",
+                     creds=None):
     """
     Updates a current transient with new data. Note that this routine uses
     strictly the PATCH method to provide a partial update to a transient,
@@ -807,9 +857,7 @@ def update_transient(pk=None,
         the post-submission HTTP response
     """
     url = URL_SCHEMA
-    username = USERNAME
-    password = PASSWORD
-    token = ACCESS_TOKEN
+    username, password, token = credentials(creds)
     if pk is None:
         return
     else:
@@ -831,7 +879,7 @@ def update_transient(pk=None,
     )
     return check_request(request=r, caller="update_transient()", printout=printout, return_mode=return_mode)
 
-def delete_transient(pk=None, printout=True, timeout=15, return_mode="listdict"):
+def delete_transient(pk=None, printout=True, timeout=15, return_mode="listdict", creds=None):
     """
     Deletes a current transient.
 
@@ -855,9 +903,7 @@ def delete_transient(pk=None, printout=True, timeout=15, return_mode="listdict")
         the post-submission HTTP response
     """
     url = URL_SCHEMA
-    username = USERNAME
-    password = PASSWORD
-    token = ACCESS_TOKEN
+    username, password, token = credentials(creds)
     if pk is None:
         return
     else:
