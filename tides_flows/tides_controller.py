@@ -41,7 +41,7 @@ from tides_db import TIDES_RUN_LOCK_KEY   # noqa: F401  (kept importable from he
 load_dotenv()
 MATCH_RADIUS_DEG = 0.000277778          # 1 arcsec: the ONLY place the match radius is defined
 DEACTIVATE_AFTER_DAYS = float(os.getenv('DEACTIVATE_AFTER_DAYS', '10'))   # Chris: choose 7-10
-FAINT_LIMIT_MAG = 22.5                  # deactivate when every recorded band is fainter than this
+FAINT_LIMIT_MAG = 22.5                  # deactivate when every usable detection on the latest night is fainter
 KAFKA_MAX_MESSAGES = int(os.getenv('KAFKA_MAX_MESSAGES', '20000'))
 REPORT_MAX_ROWS = 200                   # rows per table in the Prefect report artifact (counts are always complete)
 

@@ -379,7 +379,7 @@ A plugin's `get_targets(pipeline_id, topic, group_id, max_messages)` returns `(D
 | `survey_id` | int | `survey_ids.survey_id` (LSST 1, ZTF 2, …). |
 | `pipeline_id` | int | `pipelines.pipeline_id` of the selection pipeline/version. |
 | `ra`, `dec` | float | Degrees. |
-| `jdmin`, `jdmax` | float | **MJD** of the first and latest detection. (The names are historical: they hold MJD, not JD.) |
+| `jdmin`, `jdmax` | float | **MJD** of the first and latest detection of any kind, including negative difference detections (§7.4). (The names are historical: they hold MJD, not JD.) |
 | `latest_filter` | JSON str | `{band_key: MJD of that band's latest detection}`. |
 | `latest_mag` | JSON str | `{band_key: AB mag}`. Only real detections: **no placeholders, no NaN** (`json.dumps(..., allow_nan=False)`). |
 | `n_sources` | JSON str | `{band_key: number of detections}`. |
@@ -389,6 +389,7 @@ A plugin's `get_targets(pipeline_id, topic, group_id, max_messages)` returns `(D
 **LSST** (`tides_lsst.process_transients`). Input columns are those selected by `selection_functions/Lasair-LSST-query-dev.sql`.
 - `ra`, `decl` → `ra`, `dec`.
 - `firstDiaSourceMjdTai` / `lastDiaSourceMjdTai` → `jdmin` / `jdmax` (MJD, TAI).
+  - **`jdmax` also moves for negative difference detections** (a source fainter than the template), which carry no magnitude. So `jdmax` only feeds the survey clock (§7.9). Staleness, the faint rule, reactivation and the magnitude sent to 4MOST all use the per-band **usable** detections below.
 - Bands **g, r, i, z** only (`LSST_BANDS`; u and y are deliberately ignored). A band gets a magnitude only if `<b>_psfFlux > 0` and `<b>_latestMJD` is set. Then `mag = −2.5·log10(flux_nJy) + 31.4`.
 - `n<b>Sources` → `n_sources`.
 
@@ -427,7 +428,7 @@ All inside the survey's transaction (`ingest_survey_targets` → `upsertToMaster
 There is **one UPDATE per object**, even if several alerts matched it:
 - `jdmin = LEAST(...)`, `jdmax = GREATEST(...)`: the time span only widens.
 - `latest_mags`, `latest_mjd` and `n_sources` are merged **per band**, by the SQL function `tides_merge_bands`. A band's value is replaced only if the incoming MJD for that band is **newer**.
-- Only a **genuinely new detection** (incoming `jdmax` > stored `jdmax`) may:
+- Only a **genuinely new usable detection** may make the changes below. That means the incoming alert carries a band magnitude (in [3, 50]) whose MJD is newer than the newest band MJD already stored. A newer `jdmax` alone is **not** enough (it may be a negative detection, §7.4), and neither is a late alert carrying an older detection. The changes are:
   - set `active = TRUE` (and `sync_pending = TRUE` if it was inactive): the object is reactivated;
   - move `updated`;
   - change `last_survey_id`.
@@ -444,17 +445,24 @@ There is **one UPDATE per object**, even if several alerts matched it:
 
 - **`recordHeartbeat.sql`** inserts `(survey_id, floor(jdmax − 0.5))` for every staged alert into `survey_nights`. That's the observing night, in Rubin's `dayObs` convention. A night exists in the table only if the survey sent us at least one TiDES alert that night.
 - **`deactivateUnobserved.sql`** (one statement, run after all surveys) deactivates an active object when **either**:
-  1. **Stale:** the survey that made its latest detection (`last_survey_id`) has observed on more than `DEACTIVATE_AFTER_DAYS` nights after the object's last detection night. Reason: `stale_<N>d`. The `d` is historical; it means nights.
-     - Rows created before the migration have no `last_survey_id`. For those, wall-clock days since `jdmax` are used instead.
-  2. **Faint:** every recorded band magnitude is fainter than 22.5. Reason: `faint_alert`.
+  1. **Stale:** the survey that made its latest usable detection (`last_survey_id`) has observed on more than `DEACTIVATE_AFTER_DAYS` nights after the night of the object's **newest usable detection** (the newest MJD in `latest_mjd`, not `jdmax`). Reason: `stale_<N>d`. The `d` is historical; it means nights.
+     - Rows created before the migration have no `last_survey_id`. For those, wall-clock days since the newest usable detection are used instead.
+     - A row with no usable detection at all falls back to `jdmax`.
+  2. **Faint:** every usable detection on the object's **most recent usable night** is fainter than 22.5 (`FAINT_LIMIT_MAG`). An older, brighter band does not keep it active. Reason: `faint_alert`.
+- **Usable detection:** a band in `latest_mags` with a magnitude in [3, 50] and an MJD in `latest_mjd`. The plugins store only real, positive-flux detections (g/r/i/z for LSST), so negative difference detections never count. A **night** is `floor(mjd − 0.5)`, as for the survey clock.
 - Deactivated rows get `sync_pending = TRUE`, so 4MOST is told, and a `deactivated` event with the reason.
 
 Why it is done this way:
 - Maintenance, bad weather and our own outages add no nights, so they never age an object. A 12-day shutdown causes zero flips.
 - A transient that is genuinely not detected while the survey keeps observing is switched off after N nights.
 - **No model of how transients fade is used**, and there is **no maximum lifetime**. Both were deliberate TiDES decisions to keep the selection function simple and unbiased.
-- **Fade → rebrighten → fade works.** A new detection reactivates the object (4MOST is told `is_active=true`), and N quiet observing nights deactivate it again.
-- Under the current Lasair LSST filter every alert has at least one band ≤ 22.5, so the faint rule effectively never fires for LSST-only objects. Fading is detected by absence of alerts.
+- **Fade → rebrighten → fade works.** A new usable detection reactivates the object (4MOST is told `is_active=true`), and N quiet observing nights deactivate it again.
+- **Why usable detections and not `jdmax` (December 2026).** In the first live run, a negative i-band detection had moved `jdmax` to the current night for an object whose last positive detection was about a year old. As a result:
+  - the object stayed active;
+  - a negative detection could have revived it;
+  - 4MOST got its year-old r = 24.3.
+  37 of 633 active objects had their newest usable magnitude more than 10 days older than `jdmax`.
+- The Lasair filter now also requires a bright, positive detection in the latest band. So the faint rule rarely fires for new LSST alerts, and fading shows up mainly as missing alerts. The rule still catches objects whose newest night is faint.
 
 ### 7.10 4MOST sync (`fourmost_sync.sync_pending_to_4most`)
 
@@ -556,7 +564,7 @@ The sequence is `NO CYCLE` (migration 003): if the cap is ever reached, inserts 
 | `template` | `SN_spec_specid56_snt1_phase5_redshift0.169.fits` | |
 | `ruleset` | `tides_snMay2024` | |
 | `extent_flag`, `extent_parameter`, `extent_index` | 0, 0, 0 | point source |
-| `mag`, `mag_type` | latest real detection and its band (§8.4) | |
+| `mag`, `mag_type` | brightest usable detection on the most recent night, and its band (§8.4) | |
 | `t_exp_d`, `t_exp_g`, `t_exp_b`, `t_exp_s` | 38, 38, 4300, 4300 | carried over from the original controller; meaning to be confirmed with 4MOST (§15) |
 | `classification` | `TRA` | |
 | `is_active` | `true` | |
@@ -579,8 +587,11 @@ Source: `https://4most.mpe.mpg.de/static/manual/Target_catalog_format_specificat
 
 ### 8.4 Magnitude policy and milestones
 
-- **First POST:** the magnitude of the **most recent real detection**, in a band 4MOST understands, labelled with that band (`latest_detection`). Ties on date go to the brighter band.
-- **Afterwards:** a PATCH of `mag` + `mag_type` **only when** the latest detection is at or brighter than a milestone (18, 17, 16, 15) that is brighter than what 4MOST already has (`mag_4most`). Fading is never reported, and nothing is sent below 15.
+- **First POST:** the **brightest usable detection on the object's most recent night with a usable detection** (`latest_detection`), labelled with its band.
+  - **Usable:** a band 4MOST understands, a magnitude in [3, 50], and an MJD.
+  - **Night:** `floor(mjd − 0.5)`, so the g/r/i/z visits of one night are compared together.
+  - **Older nights are never used**, however bright they were. Ties on magnitude go to the later MJD.
+- **Afterwards:** a PATCH of `mag` + `mag_type` **only when** that same detection is at or brighter than a milestone (18, 17, 16, 15) that is brighter than what 4MOST already has (`mag_4most`). Fading is never reported, and nothing is sent below 15.
   - Reason (4MOST's request): very bright targets cause flux leakage and crosstalk on the CCD and can contaminate other spectra.
   - Consequence: a target that peaked at 16 and faded keeps `mag=16` in 4MOST (open question for 4MOST, §15).
 - Whether a milestone is due is recomputed every run from the data. Nothing needs to be flagged. A rejected milestone PATCH is retried next run and never blocks `is_active` updates.

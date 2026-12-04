@@ -12,7 +12,9 @@ specification (Target_catalog_format_specification):
     TiDES stores MJD everywhere; convert with mjd_to_jd() here and nowhere else.
 
 Magnitude policy (requested by 4MOST):
-  - the first POST carries the magnitude of the LATEST real detection, with its own band;
+  - the first POST carries the BRIGHTEST usable detection from the object's most recent night
+    with a usable (positive-flux, g/r/i/z or ZTF g/r) detection, with its own band
+    (latest_detection below). An older band is never used, however bright it was;
   - afterwards we PATCH mag + mag_type only when the object gets brighter than a milestone
     (18, 17, 16, 15) that 4MOST has not been told about yet. Fainter: no update. Brighter
     than 15: nothing more to report.
@@ -90,13 +92,23 @@ def _as_dict(value):
     return {}
 
 
+def night_of(mjd):
+    """The observing night an MJD belongs to: floor(mjd - 0.5), as in survey_nights."""
+    return math.floor(float(mjd) - 0.5)
+
+
 def latest_detection(latest_mags, latest_mjd):
     """
-    The most recent real detection in a band 4MOST understands, as (band, mag, mjd).
-    Returns None if there is none. Ties on MJD go to the brighter magnitude.
+    The magnitude to give 4MOST, as (band, mag, mjd): the BRIGHTEST usable detection on the
+    object's most recent night with a usable detection. Returns None if there is none.
+
+    Usable: a band 4MOST understands, a magnitude in [3, 50] and an MJD > 0. The stream plugins
+    only store real, positive-flux detections, so a negative difference detection never counts.
+    Taking the whole night (not the single latest MJD) means the g/r/i/z visits of one night are
+    compared fairly. Ties on magnitude go to the later MJD, then the band name.
     """
     mags, mjds = _as_dict(latest_mags), _as_dict(latest_mjd)
-    best = None
+    usable = []
     for band, mag in mags.items():
         mjd = mjds.get(band)
         if band not in MAG_TYPE_FOR_BAND or not (is_number(mag) and is_number(mjd)):
@@ -104,9 +116,12 @@ def latest_detection(latest_mags, latest_mjd):
         mag, mjd = float(mag), float(mjd)
         if not (MAG_MIN <= mag <= MAG_MAX) or mjd <= 0:
             continue                      # e.g. the old 56.4 placeholder
-        if best is None or (mjd, -mag) > (best[2], -best[1]):
-            best = (band, mag, mjd)
-    return best
+        usable.append((band, mag, mjd))
+    if not usable:
+        return None
+    last_night = max(night_of(mjd) for _, _, mjd in usable)
+    tonight = [d for d in usable if night_of(d[2]) == last_night]
+    return min(tonight, key=lambda d: (d[1], -d[2], d[0]))
 
 
 def checked_position(ra, dec):
@@ -205,7 +220,7 @@ def milestone_mag_update(row):
     """
     The PATCH {mag, mag_type} owed to 4MOST, or None.
 
-    Owed when the latest detection is at or brighter than a milestone (18/17/16/15) that is
+    Owed when latest_detection() (the brightest on the most recent night) is at or brighter than a milestone (18/17/16/15) that is
     brighter than the magnitude 4MOST already has (row['mag_4most']; unknown counts as faint).
     """
     detection = latest_detection(row.get('latest_mags'), row.get('latest_mjd'))

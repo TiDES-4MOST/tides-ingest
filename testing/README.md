@@ -24,6 +24,7 @@ For the full picture (what each step of the pipeline does and why), see [../USER
 | File | Run | What it checks |
 |---|---|---|
 | `test_4most_downtime.py` | `python testing/test_4most_downtime.py` | Mock ingest (3 objects, all pending). Then 4MOST **down**: nothing marked synced. Then a POST whose response is lost: rows `ambiguous`. Then recovery: rows found by name and adopted, **no duplicates**. Also asserts every request went to the fake. |
+| `test_usable_detections.py` | `python testing/test_usable_detections.py` | Staleness, the faint rule, reactivation and the 4MOST magnitude use the newest **usable** (positive-flux) detections, never `jdmax`. Covers: `latest_detection` (brightest on the latest night, night boundary, ties); a negative detection neither keeps a stale object alive nor revives an inactive one; faint on the latest night despite an older bright band. No 4MOST traffic. |
 | `test_host_matching.py` | `python testing/test_host_matching.py` | Host association, catalogue dedup and the four queue scenarios. Needs **live Lasair Sherlock** and a working token/endpoint pair (USER_GUIDE.md §9). 4MOST is faked. |
 | mock pipeline | `TIDES_DB_DATABASE=tides_dev_test python -c "import sys; sys.path.insert(0,'tides_flows'); import tides_controller as t; t.run_target_workflow(test_mode=True)"` | Matching (an LSST and a ZTF alert 0.5″ apart merge into one object), events, survey clock, deactivation. `test_mode` refuses databases without `test`/`scratch`/`mock` in the name, and never writes to 4MOST. |
 
