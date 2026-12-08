@@ -296,7 +296,7 @@ The flows call `load_dotenv()`, which reads `.env` from the repository root. Var
 | `FOURMOST_USERNAME`, `FOURMOST_PASSWORD`, `FOURMOST_ACCESS_TOKEN` | `configure_from_env`, host flow, utils | – | | | 4MOST credentials (basic auth and/or token). |
 | `FOURMOST_SURVEY_ID` | `configure_from_env` | `15` | | `15` | `uploadedfor_survey_id` (TiDES = 15, **shared** with subsurvey `source`). |
 | `SURVEYS_ENABLED` | controller | `lsst` | `lsst` | `lsst` (add `ztf` only after §15 item Z) | Comma list of surveys to ingest. |
-| `LASAIR_LSST_TOPIC` | controller | `lasair_16TiDES_Frohmaier_et_al_2025` | | the TiDES LSST topic | Kafka topic published by our Lasair filter. |
+| `LASAIR_LSST_TOPIC` | controller | `lasair_160a4be821` | | the TiDES LSST topic | Kafka topic published by our Lasair filter. |
 | `LASAIR_LSST_GROUP_ID` | controller via `stream_utils` | random `tides-lsst-dev-xxxxxxxx` | **unset** (random, see §7.3), or a dev-only name | **fixed**, e.g. `tides-lsst-prod-1` | Kafka consumer group. Offsets are committed to it after each successful run. **The production value must never appear in a development `.env`.** |
 | `LASAIR_ZTF_TOPIC`, `LASAIR_ZTF_GROUP_ID` | controller | – / random | | when ZTF goes live | As above, for ZTF. |
 | `LSST_PIPELINE_NAME`, `LSST_PIPELINE_VERSION` | controller | `TiDES-LSST-default`, `v1.0` | | the current selection version | Which `pipelines` row the LSST alerts are recorded under (§10.2). The run fails if the row doesn't exist. |
@@ -829,7 +829,7 @@ The production host (`tides-ingest`) runs everything as services that come back 
 | Worker | `prefect worker start --pool spo_4most` as the systemd service `spo_4most-worker` (waits for the API after boot, restarts forever), plus the `spo_4most-flow-drain` shutdown hook | `deploy/worker/` |
 | Flow image | `spo_4most_ingest:<git sha>`, built from `Dockerfile` (pinned base, code in `/opt/prefect/tides-ingest`). It contains **no secrets**: `.env` is in `.dockerignore`. | `Dockerfile` |
 | Deployments | `tides-ingest/spo_4most-ingest` (hourly, `0 * * * *` UTC) and `tides-ostd-sync/spo_4most-ostd-sync` (`30 16 * * *` UTC), work pool `spo_4most` (docker) | `prefect.yaml` |
-| Alerts | six Prefect automations (failed/crashed runs, no completed run, worker gone, zombie runs) → Slack/Mattermost webhook | `deploy/automations/` |
+| Alerts | seven Prefect automations (failed/crashed runs, no completed run, worker gone, zombie runs, no LSST alerts for 72 h) → Slack/Mattermost webhook | `deploy/automations/` |
 | Backups | nightly `pg_dump` of the TiDES and Prefect databases | `deploy/backup/` |
 
 Each flow run gets:
@@ -1048,6 +1048,47 @@ COMMIT;
 - Run `./migrate.sh` (from `database_setup/`) on each database.
 - **Never edit an applied migration.** Write a new one.
 
+### 12.16 The LSST stream has gone quiet
+The automation **"tides: no LSST alerts"** fires when no LSST alert has reached the database for 72 h. Runs that read nothing still end Completed, so this is the only signal. The flow emits the Prefect event `tides.survey.alerts-ingested` (resource `tides.survey.lsst`) after every survey transaction that stored at least one alert; the automation fires when that event stops.
+
+It happened in December 2026: **Lasair renamed our topic without notice** (`lasair_16TiDES_Frohmaier_et_al_2025` → `lasair_160a4be821`). The old topic still existed, so every run joined it without error and found nothing new.
+
+1. **Is the stream really quiet?** The last nights with LSST alerts (a night is `floor(MJD − 0.5)`, the Chilean evening it started):
+   ```sql
+   SELECT * FROM survey_nights WHERE survey_id = 1 ORDER BY night DESC LIMIT 5;
+   ```
+2. **Lasair:** is our filter still active and streaming to Kafka, and does its topic name still match `LASAIR_LSST_TOPIC` in `/etc/tides/spo_4most.env`? Lasair's own news or status pages: is LSST observing?
+3. **Kafka offsets** (read-only: it never subscribes, polls or commits). On the production host, with the topic and group from `/etc/tides/spo_4most.env`:
+   ```bash
+   cat > /tmp/kafka_check.py <<'PY'
+   import datetime as dt, sys
+   from confluent_kafka import Consumer, TopicPartition
+   topic, group, since = sys.argv[1], sys.argv[2], sys.argv[3]          # since: e.g. 2026-12-04T17:06
+   c = Consumer({'bootstrap.servers': 'lasair-lsst-kafka.lsst.ac.uk:9092', 'group.id': group,
+                 'enable.auto.commit': False})
+   md = c.list_topics(topic, timeout=15)
+   print('topic error:', md.topics[topic].error)
+   parts = sorted(md.topics[topic].partitions)
+   tps = [TopicPartition(topic, p) for p in parts]
+   ms = int(dt.datetime.fromisoformat(since).replace(tzinfo=dt.timezone.utc).timestamp() * 1000)
+   after = c.offsets_for_times([TopicPartition(topic, p, ms) for p in parts], timeout=15)
+   for tp, cm, a in zip(tps, c.committed(tps, timeout=15), after):
+       lo, hi = c.get_watermark_offsets(tp, timeout=15)
+       print(f"partition {tp.partition}: low {lo} high {hi} committed {cm.offset} first-after-since {a.offset}")
+   c.close()
+   PY
+   IMG=$(docker image ls spo_4most_ingest --format '{{.Repository}}:{{.Tag}}' | head -1)
+   docker run --rm -v /tmp/kafka_check.py:/check.py:ro "$IMG" python /check.py <topic> <group> <since, UTC>
+   ```
+   | Result | Meaning |
+   |---|---|
+   | `committed == high`, `first-after-since` is -1 | nothing new on the topic: Lasair side (renamed topic, filter not streaming, no observing) |
+   | `high > committed` | alerts wait on the topic but the runs don't read them: our bug |
+   | `committed == high` but `first-after-since` is lower | another consumer with our group id read them (a second copy of the `.env`?) |
+   | `topic error` is not `None` | the topic doesn't exist (the run would also fail) |
+4. **Topic renamed:** set the new `LASAIR_LSST_TOPIC` in `/etc/tides/spo_4most.env` and keep the group id. The file is mounted into each run, so no redeploy is needed. The group has no offsets on the new topic, so the next run reads everything Lasair still retains there (safe, §7.7; up to `KAFKA_MAX_MESSAGES` per run). Also update the default in `.env.example` and `tides_controller.fetch_lsst_targets`.
+5. Alerts older than Lasair's retention can't be re-read from Kafka (§12.7).
+
 ---
 
 ## 13. Testing
@@ -1158,7 +1199,7 @@ From the October 2026 review (the full report is in the maintainer's notes, `imp
 | `RuntimeError: LASAIR_LSST_GROUP_ID must be set in production` | production without a fixed group id | set it in `.env` |
 | `ValueError: CRITICAL FIX REQUIRED: Pipeline '…' version '…' does not exist` | `*_PIPELINE_NAME/VERSION` don't match a `pipelines` row | insert the row (§10.2) or fix `.env` |
 | `TimeoutError: No Kafka partition assignment after 60 s` | Kafka unreachable, wrong topic, or network | check `LASAIR_LSST_TOPIC` and connectivity; it retries next run |
-| Run is green but nothing was ingested for days | the Lasair filter passes nothing; or the topic name changed | check Lasair; the survey clock (§11.4) |
+| Run is green but nothing was ingested for days (alert "TiDES: no LSST alerts") | Lasair renamed the topic, the filter stopped streaming, or no observing | §12.16 |
 | Many `Dropping alert … is not a plausible MJD` | a plugin received JD (or future dates) | fix the plugin's unit conversion (§7.4) |
 | `FileNotFoundError: ./sql_tasks/…` | run from the wrong directory | run from the repo root (the deployment sets this) |
 | `psql: … password authentication failed` in `setupDB.sh`/`migrate.sh` | the scripts pass no password | use `~/.pgpass` or `PGPASSWORD`; check `TIDES_DB_*` in `../.env` |

@@ -20,6 +20,7 @@ import pandas as pd
 import numpy as np
 import sqlalchemy
 from prefect.cache_policies import NO_CACHE
+from prefect.events import emit_event
 import submit_transients as st
 import json 
 from pandas.api import types
@@ -191,7 +192,7 @@ def fetch_lsst_targets(engine, pipeline_name=None, pipeline_version=None, topic=
     """
     pipeline_name = pipeline_name or os.getenv('LSST_PIPELINE_NAME', 'TiDES-LSST-default')
     pipeline_version = pipeline_version or os.getenv('LSST_PIPELINE_VERSION', 'v1.0')
-    topic = topic or os.getenv('LASAIR_LSST_TOPIC', 'lasair_16TiDES_Frohmaier_et_al_2025')
+    topic = topic or os.getenv('LASAIR_LSST_TOPIC', 'lasair_160a4be821')
     group_id = group_id or stream_utils.group_id_from_env('LASAIR_LSST_GROUP_ID', 'tides-lsst')
 
     print(f"Fetching targets from tides_lsst using pipeline: {pipeline_name} ({pipeline_version})...")
@@ -492,6 +493,20 @@ def updateTiDESMasterwith4MOSTKey(newTable, cnx):
 
 SURVEY_IDS = {'lsst': 1, 'ztf': 2}
 
+# Emitted when a survey's alerts are safely in the database. The automation "tides: no LSST alerts"
+# (deploy/automations/create_automations.py) alerts when it stops arriving: a run that reads nothing is
+# still Completed, so a silent stream (e.g. Lasair renamed our topic) is otherwise invisible.
+SURVEY_EVENT = 'tides.survey.alerts-ingested'
+
+def emit_survey_ingested(name, n_new, n_matched):
+    """Tell Prefect that survey ``name`` delivered alerts. Never fails the run."""
+    try:
+        emit_event(event=SURVEY_EVENT,
+                   resource={'prefect.resource.id': f'tides.survey.{name}', 'prefect.resource.name': name},
+                   payload={'new': int(n_new), 'matched': int(n_matched)})
+    except Exception as e:
+        print(f"Event {SURVEY_EVENT} for {name} not emitted ({e}); carrying on.")
+
 def fetch_survey(name, engine, test_mode):
     """Returns (targets, consumer). test_mode uses the mock streams and has no consumer."""
     if test_mode:
@@ -548,8 +563,11 @@ def run_target_workflow(connect_db=True, test_mode=False):
                 consumer = None
                 try:
                     targets, consumer = fetch_survey(name, engine, test_mode)
-                    ingest_survey_targets(engine, targets, SURVEY_IDS[name])
+                    new_rows, updated = ingest_survey_targets(engine, targets, SURVEY_IDS[name])
                     stream_utils.commit_offsets(consumer)      # only after the DB commit above
+                    # Mock alerts must never tell the production alerting that the stream is alive
+                    if not test_mode and len(new_rows) + len(updated) > 0:
+                        emit_survey_ingested(name, len(new_rows), len(updated))
                 except Exception:
                     failed.append(name)
                     print(f"!!! Survey {name} FAILED; its alerts will be re-read next run.\n{traceback.format_exc()}")

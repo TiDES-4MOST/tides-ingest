@@ -2,7 +2,7 @@
 """
 create_automations.py: the alerting for the TiDES Prefect deployment.
 
-Creates (or replaces: it is idempotent) one webhook block and six automations, all named "tides: ...":
+Creates (or replaces: it is idempotent) one webhook block and seven automations, all named "tides: ...":
 
   tides: zombie flow runs        a Running flow run sent no heartbeat for 15 min (its process or VM died)
                                  -> mark it Crashed (which then triggers "run failed")
@@ -11,6 +11,8 @@ Creates (or replaces: it is idempotent) one webhook block and six automations, a
   tides: no completed ingest     no Completed run of tides-ingest/spo_4most-ingest for 3 h -> webhook
   tides: no completed ostd sync  no Completed run of tides-ostd-sync/spo_4most-ostd-sync for 26 h -> webhook
   tides: work pool not ready     the spo_4most pool has no live worker               -> webhook
+  tides: no LSST alerts          no LSST alert reached the database for 72 h (the flow emits
+                                 tides.survey.alerts-ingested; a silent stream still Completes) -> webhook
 
 The webhook is a Slack or Mattermost *incoming webhook* (both accept {"text": ...}). Its URL is read
 from the environment, never from the command line (shell history):
@@ -41,6 +43,8 @@ BLOCK_NAME = "tides-alerts"
 POOL = "spo_4most"
 INGEST = "tides-ingest/spo_4most-ingest"
 OSTD = "tides-ostd-sync/spo_4most-ostd-sync"
+SURVEY_EVENT = "tides.survey.alerts-ingested"   # emitted by tides_flows/tides_controller.py
+QUIET_STREAM_HOURS = 72   # about 3 observing nights; one night lost to weather or maintenance is normal
 FINAL_STATES = ["prefect.flow-run.Completed", "prefect.flow-run.Failed", "prefect.flow-run.Cancelled",
                 "prefect.flow-run.Crashed", "prefect.flow-run.TimedOut"]
 
@@ -123,6 +127,21 @@ def build(block_id, ingest_id, ostd_id):
             actions=[notify(block_id, f"TiDES: work pool {POOL} has no worker",
                             "No worker is polling the pool: no flow will run. "
                             "Check: systemctl status spo_4most-worker; journalctl -u spo_4most-worker.")],
+        ),
+        Automation(
+            name="tides: no LSST alerts",
+            description=f"No LSST alert reached the TiDES database for {QUIET_STREAM_HOURS} h "
+                        f"(no {SURVEY_EVENT} event for tides.survey.lsst).",
+            trigger=EventTrigger(
+                expect={SURVEY_EVENT},
+                match={"prefect.resource.id": "tides.survey.lsst"},
+                posture=Posture.Proactive, threshold=1, within=timedelta(hours=QUIET_STREAM_HOURS)),
+            actions=[notify(block_id, f"TiDES: no LSST alerts for {QUIET_STREAM_HOURS} hours",
+                            f"The ingest runs complete, but no LSST alert has reached the database for "
+                            f"{QUIET_STREAM_HOURS} hours. Weather or a Rubin/Lasair outage can explain it; "
+                            "otherwise check that our Lasair filter is still streaming and that its topic "
+                            "name still matches LASAIR_LSST_TOPIC (Lasair renamed it once without notice). "
+                            "USER_GUIDE.md: 'The LSST stream has gone quiet'.")],
         ),
     ]
     return autos
