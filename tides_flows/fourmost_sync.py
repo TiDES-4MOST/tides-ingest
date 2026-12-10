@@ -20,7 +20,8 @@ In each outbox:
 
 Rules:
   1. sync_pending is only cleared when 4MOST CLEARLY confirmed the change: HTTP 2xx, a JSON body,
-     and (for PATCH) the body shows the value we asked for. An error body is never a success.
+     and (for PATCH) the body shows the value we asked for. An error body is never a success:
+     a 2xx with {"err": ...} is 'rejected' (4MOST's message goes into sync_last_error).
   2. A row is marked sync_state='ambiguous' (and committed) BEFORE its POST is sent, and only
      un-marked when 4MOST's answer is clear. So a POST whose outcome we cannot know (timeout,
      connection reset, 5xx, an HTML page with 200, or this process dying mid-request) stays
@@ -65,6 +66,27 @@ TIMEOUT_SECONDS = 60
 MILESTONE_REJECT_BACKOFF_DAYS = 7       # don't repeat a rejected mag PATCH every hour on a shared API
 REJECTED_CODES = {400, 404, 409, 422}   # 4MOST looked at THIS item and said no
 MATCH_RADIUS_ARCSEC = fourmost_links.MATCH_RADIUS_ARCSEC
+
+
+def fourmost_error(body):
+    """
+    4MOST's message when a 2xx JSON body is really an error, else None. 4FS_WI sometimes answers a
+    refused POST with HTTP 200 and {"err": "..."} (e.g. tides_4most_log 370, 2026-12-10: a blank
+    classification). Assumed: nothing is created then (4FS_WI validates the whole request first), so
+    a rejected batch is re-sent item by item. If 4MOST ever creates some items AND answers "err",
+    that would duplicate them: check with 4MOST if this changes.
+    """
+    if isinstance(body, dict) and body.get('err') not in (None, ''):
+        return str(body['err'])
+    return None
+
+
+def failure_detail(response, error):
+    """What to record when there is no JSON body to show: the exception, or HTTP status + start of the text."""
+    if error is not None:
+        return repr(error)
+    text_start = ' '.join((response.text or '').split())[:300]
+    return f"HTTP {response.status_code}: {text_start or '(empty body)'}"
 
 
 # ---------------------------------------------------------------- the two outboxes
@@ -160,11 +182,15 @@ class FourmostClient:
         """
         Returns (outcome, body). outcome is one of:
           'ok'        2xx with a JSON body (callers still check the body makes sense); DELETE: any 2xx
-          'rejected'  4MOST refused this item (400/404/409/422) - retrying the same thing won't help;
-                      also a POST we refused to send because it is for another survey
+          'rejected'  4MOST refused this item (400/404/409/422, or 2xx with {"err": ...}) - retrying
+                      the same thing won't help; also a POST we refused to send because it is for
+                      another survey
           'ambiguous' POST only: it may or may not have been created
           'retry'     nothing changed on 4MOST (or PATCH/GET/DELETE, which are safe to repeat): try next run
           'dry_run'   nothing was sent
+        body is the JSON body. When the call did not succeed it is something worth storing in
+        sync_last_error instead: 4MOST's "err" message, or (no JSON body) the HTTP status and the
+        start of the response text, or the exception.
         """
         url = st.URL_SCHEMA if pk is None else f"{st.URL_SCHEMA.rstrip('/')}/{pk}/"
         if flt:
@@ -206,10 +232,13 @@ class FourmostClient:
             except ValueError:
                 body = None                    # e.g. an HTML "Internal error" page, or a 204
 
+        err = fourmost_error(body)
         if isinstance(error, requests.exceptions.InvalidJSONError):
             outcome = 'rejected'
         elif error is not None:
             outcome = 'ambiguous' if method == 'POST' else 'retry'
+        elif 200 <= response.status_code < 300 and err is not None:
+            outcome = 'rejected'               # 4MOST's own error, sent with a 2xx status
         elif 200 <= response.status_code < 300 and (body is not None or method == 'DELETE'):
             outcome = 'ok'
         elif response.status_code in REJECTED_CODES:
@@ -226,6 +255,10 @@ class FourmostClient:
             status = 'no response' if response is None else response.status_code
             print(f"4MOST {method} ({self.key.name}) for {self.outbox.id_col}(s) {list(ids)[:5]}: "
                   f"{outcome} ({status}) {error or response.text[:200]}")
+            if err is not None:
+                body = f"4MOST error: {err}"
+            elif body is None:
+                body = failure_detail(response, error)
         return outcome, body
 
 

@@ -55,7 +55,7 @@ def add_s10(conn, ra, dec, mag=19.0):
     return row.tides_id
 
 
-def add_s16(conn, ra, dec, name, subsurvey='T_TDE'):
+def add_s16(conn, ra, dec, name, subsurvey='T_TDE', **extra):
     """subsurvey=None: the upload has no subsurvey at all."""
     upload = conn.execute(text("""
         INSERT INTO s16.uploads (uploaded_by, filename, survey_id) VALUES ('test', 'test.json', 46)
@@ -64,6 +64,7 @@ def add_s16(conn, ra, dec, name, subsurvey='T_TDE'):
                      "mag_type": "LSST_r_AB", "cadence": 0, "s16_object_id": name}
     if subsurvey is not None:
         upload_params["subsurvey"] = subsurvey
+    upload_params.update(extra)
     params = json.dumps(upload_params)
     sid = conn.execute(text("""
         INSERT INTO s16.targets (upload_id, s16_object_id, name, ra, dec, raw_upload_params)
@@ -344,6 +345,33 @@ def main():
           and sum(t['name'] == 'S16-M-AMB' for t in fake.targets.values()) == 1,
           "ambiguous T_TDEHOST row adopted by name lookup, no duplicate")
     check(lookups and all('subsurvey=' not in u for u in lookups), "S16 lookup is by name only")
+
+    print("\n[N] 4MOST answers 200 {err} -> rejected with its message; 200 HTML -> ambiguous with status + text")
+    fake.validate = lambda item: ("classification: This field may not be blank."
+                                  if item.get('classification') == '' else None)
+    good = add_s16(conn, 110.0, -10.0, 'S16-N-GOOD', classification='TDE')
+    bad = add_s16(conn, 111.0, -10.0, 'S16-N-BLANK', classification='')
+    run(engine)
+    fake.validate = None
+    rgood, rbad = s16(conn, good), s16(conn, bad)
+    check(rgood['pk_4most'] is not None and rgood['sync_state'] is None, "good row of the refused batch sent on its own")
+    check(rbad['sync_state'] == 'failed' and rbad['pk_4most'] is None
+          and 'may not be blank' in (rbad['sync_last_error'] or ''),
+          f"200 {{err}} -> failed, 4MOST's message kept ({rbad['sync_last_error']})")
+    check(sum(t['name'] in ('S16-N-GOOD', 'S16-N-BLANK') for t in fake.targets.values()) == 1, "...and no duplicate")
+    n_log = conn.execute(text("SELECT count(*) FROM tides_4most_log WHERE outcome = 'rejected' AND status_code = 200"
+                              " AND :i = ANY(s16_target_ids)"), {'i': bad}).scalar()
+    check(n_log >= 1, "logged as 'rejected' with HTTP 200")
+    html = add_s16(conn, 112.0, -10.0, 'S16-N-HTML')
+    fake.fail_mode = 'html_200'
+    run(engine)
+    fake.fail_mode = None
+    rh = s16(conn, html)
+    check(rh['sync_state'] == 'ambiguous' and 'HTTP 200' in (rh['sync_last_error'] or '')
+          and 'Internal error 500' in rh['sync_last_error'] and 'None' not in rh['sync_last_error'],
+          f"200 HTML -> ambiguous, status + text kept ({rh['sync_last_error']})")
+    run(engine)
+    check(s16(conn, html)['pk_4most'] is not None, "...then looked up (not there) and sent")
 
     print("\n[J] OSTD ingestion: ids synced exactly (64-bit), linked pairs share one object")
     run(engine)

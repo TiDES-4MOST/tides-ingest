@@ -488,9 +488,9 @@ After 3 consecutive network or server failures a client stops for this run (circ
 
 | Outcome | When | Row becomes |
 |---|---|---|
-| `ok` | 2xx with a JSON body | synced (`sync_pending=FALSE`, `sync_state=NULL`) |
-| `rejected` | 400/404/409/422, or a payload that can't be encoded | `failed` (needs a human, §12.3) |
-| `ambiguous` | POST with timeout, connection error, 5xx, or 2xx with a non-JSON body (4MOST has returned HTML error pages with 200) | `ambiguous` (automatic lookup next run) |
+| `ok` | 2xx with a JSON body that is not an error | synced (`sync_pending=FALSE`, `sync_state=NULL`) |
+| `rejected` | 400/404/409/422; 2xx with `{"err": …}` (4MOST's own error with HTTP 200, e.g. a blank `classification`; nothing is created); or a payload that can't be encoded. A rejected batch is re-sent one item at a time | `failed` (needs a human, §12.3); `sync_last_error` holds 4MOST's message |
+| `ambiguous` | POST with timeout, connection error, 5xx, or 2xx with a non-JSON body (4MOST has returned HTML error pages with 200) | `ambiguous` (automatic lookup next run); `sync_last_error` holds the HTTP status and the start of the reply |
 | `retry` | PATCH/GET failures, 401/403/429 | unchanged; tried next run |
 | `dry_run` | `FOURMOST_MODE=dry_run` | unchanged (payload logged) |
 

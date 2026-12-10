@@ -13,6 +13,12 @@ fake.fail_mode:
     'down'           every request raises ConnectionError (nothing is created)
     'lose_response'  POSTs are CREATED, then the response is lost (ReadTimeout) - the case
                      that used to produce duplicates on the next run
+    'html_200'       POSTs get HTTP 200 with an HTML "Internal error 500" page; nothing is created
+                     (as 4MOST answered an unknown subsurvey, 2026-12-10)
+
+fake.validate (optional): item -> error message or None. If any item of a POST gets a message,
+the POST is answered HTTP 200 {"err": message} and nothing is created (as 4MOST answered a blank
+classification, 2026-12-10).
 
 fake.key_surveys (optional) emulates one 4FS_WI key per survey, as in production:
     fake.key_surveys = {'s10-token': 15, 's16-token': 46}
@@ -52,6 +58,15 @@ def _response(request, status, body=None):
     return r
 
 
+def _html_response(request, status, html):
+    r = requests.Response()
+    r.status_code = status
+    r._content = html.encode()
+    r.headers['Content-Type'] = 'text/html'
+    r.url, r.request = request.url, request
+    return r
+
+
 def _now():
     return datetime.datetime.now(datetime.timezone.utc)
 
@@ -68,6 +83,7 @@ class Fake4MOST(requests.adapters.BaseAdapter):
         self.key_surveys = {}
         self.forbidden_tokens = set()
         self.ignore_filters = set()
+        self.validate = None
 
     # ------------------------------------------------------------ OSTD
     def ingest(self, ids=None):
@@ -117,6 +133,11 @@ class Fake4MOST(requests.adapters.BaseAdapter):
             items = body if isinstance(body, list) else [body]
             if any(not self._visible(survey, i) for i in items):
                 return _response(request, 403, {"detail": "You may not submit for this survey."})
+            if self.fail_mode == 'html_200':
+                return _html_response(request, 200, "<html><body><h1>Internal error 500</h1></body></html>")
+            errors = [e for e in map(self.validate or (lambda i: None), items) if e]
+            if errors:
+                return _response(request, 200, {"err": errors[0]})
             created = []
             for item in items:
                 new = dict(item, id=self.next_id, date_submitted=_now().isoformat(),
