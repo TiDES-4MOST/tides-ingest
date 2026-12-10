@@ -13,7 +13,7 @@ Policy (4MOST / TiDES, 2026-12):
 
 Safe by default:
   - one survey at a time, with that survey's own 4FS_WI key (--survey s10 | s16), and only its own
-    subsurveys (S10: tides-sn, tides-host; S16: s16). Survey 15's other programme ('source') can
+    subsurveys (S10: tides-sn, tides-host; S16: T_TDE, T_TDEHOST). Survey 15's other programme ('source') can
     never be selected;
   - at least one selection criterion besides --survey; criteria are ANDed;
   - criteria go to 4FS_WI as filters where it has them, and are then ALL re-checked here on what

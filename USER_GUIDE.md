@@ -466,7 +466,7 @@ Why it is done this way:
 
 ### 7.10 4MOST sync (`fourmost_sync.sync_pending_to_4most`)
 
-After deactivation, every run works through **two outboxes**: first S10 (`tides_master`, survey 15, subsurvey `tides-sn`), then S16 (`s16.targets`, survey 46, subsurvey `s16`; see §8.7). Each uses its own 4FS_WI key and its own `FourmostClient`, which logs every request to `tides_4most_log` (with `survey_id`, the survey whose key made it). Without an S16 key (`FOURMOST_S16_*`) the S16 steps are skipped and its rows stay pending. Each outbox goes through these steps (step 5 is S10 only):
+After deactivation, every run works through **two outboxes**: first S10 (`tides_master`, survey 15, subsurvey `tides-sn`), then S16 (`s16.targets`, survey 46, subsurvey `T_TDE` or `T_TDEHOST` as uploaded; see §8.7). Each uses its own 4FS_WI key and its own `FourmostClient`, which logs every request to `tides_4most_log` (with `survey_id`, the survey whose key made it). Without an S16 key (`FOURMOST_S16_*`) the S16 steps are skipped and its rows stay pending. Each outbox goes through these steps (step 5 is S10 only):
 
 1. **Reconcile `ambiguous` rows** (live mode only). For each, `GET ?name=<name>&subsurvey=<its subsurvey>`:
    - not found → clear the state, so step 3 POSTs again;
@@ -599,7 +599,7 @@ Source: `https://4most.mpe.mpg.de/static/manual/Target_catalog_format_specificat
 ### 8.5 OSTD ingestion and `sync_ostd`
 
 4MOST periodically ingests targets into the OSTD. `db_4MOST_tasks/sync_ostd.py` (`sync_ostd_flow(force_full_sync=False)`):
-It runs once per survey, each with its own key: S10 (`subsurvey=tides-sn` → `tides_master`), then S16 (`subsurvey=s16` → `s16.targets`, only if `FOURMOST_S16_*` is set).
+It runs once per survey, each with its own key: S10 (`subsurvey=tides-sn` → `tides_master`), then S16 (`subsurvey=T_TDE` and `subsurvey=T_TDEHOST` → `s16.targets`, only if `FOURMOST_S16_*` is set).
 1. Reads `MAX(date_ingested)` from the table and goes back 3 days (`RESCAN_DAYS`), so that a target adopted late (after an `ambiguous` POST) is not skipped. The update is idempotent. On the first run it starts from `2026-08-01`.
 2. Fetches `?date_ingested__gt=…&subsurvey=tides-sn`, following pagination.
 3. Writes `ostd_targ_id`, `ostd_u_obj_id` and `date_ingested` by `pk_4most`. The API sends `ostd_u_obj_id` (64-bit) **as a string**; every id goes through `int()`, never a float.
@@ -621,7 +621,9 @@ It only **reads** from 4MOST. It takes the same run lock as the ingest flow, and
 
 **Who sends what.**
 - The S16 portal (repo `tides_external_ingest`) only writes uploads into the schema `s16` of this database, as role `s16_portal`, which can't see `public`.
-- tides-ingest sends `s16.targets` to 4MOST in the same hourly run, straight after S10, with **S16's own 4FS_WI key** (survey 46, subsurvey `s16`).
+- tides-ingest sends `s16.targets` to 4MOST in the same hourly run, straight after S10, with **S16's own 4FS_WI key** (survey 46).
+- **Subsurvey:** S16's subsurveys in 4MOST are `T_TDE` and `T_TDEHOST`; each upload says which (`raw_upload_params.subsurvey`, required by the portal). It is sent as uploaded, never defaulted. A row without one of those two is `not_submittable`. 4MOST has no subsurvey `s16`: the first live S16 POST with it (2026-12-10) got an HTML "Internal error 500" page with HTTP 200, so its rows went `ambiguous`.
+- **Forced by TiDES:** only `uploadedfor_survey_id`, `name`, `ra`, `dec` and `is_active=true` (plus `linked_targ_id`). Everything else is S16's own fields, unchanged.
 - 4FS_WI has no key that covers all surveys: TiDES holds one key for S10 and one for S16, and each only sees its own survey's targets. So every request for a row goes through that survey's key: POST, reconcile GET, PATCH, `sync_ostd` and the clean-up tool.
 - S16 sees its status in the portal: `PENDING` → `SUBMITTED` (`pk_4most`, plus `linked_targ_id` if linked) → `INGESTED` (OSTD ids, after the daily `sync_ostd`).
 

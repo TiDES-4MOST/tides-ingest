@@ -401,7 +401,8 @@ def survey_keys_from_env():
     return {
         's10': SurveyKey('s10', int(os.getenv("FOURMOST_SURVEY_ID", "15")), ('tides-sn', 'tides-host'),
                          env("FOURMOST_USERNAME"), env("FOURMOST_PASSWORD"), env("FOURMOST_ACCESS_TOKEN")),
-        's16': SurveyKey('s16', int(os.getenv("FOURMOST_S16_SURVEY_ID", "46")), ('s16',),
+        # S16's subsurveys: the same as fourmost_payload.S16_SUBSURVEYS (4MOST has no 's16')
+        's16': SurveyKey('s16', int(os.getenv("FOURMOST_S16_SURVEY_ID", "46")), ('T_TDE', 'T_TDEHOST'),
                          env("FOURMOST_S16_USERNAME"), env("FOURMOST_S16_PASSWORD"), env("FOURMOST_S16_ACCESS_TOKEN")),
     }
 

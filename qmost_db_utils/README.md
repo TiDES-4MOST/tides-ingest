@@ -11,7 +11,7 @@
 - **One survey at a time, with its own key.** `--survey s10` uses `FOURMOST_*`; `--survey s16` uses `FOURMOST_S16_*`. Each 4FS_WI key only sees its own survey's targets.
 - **Only that survey's own subsurveys can be selected:**
   - S10: `tides-sn`, `tides-host`;
-  - S16: `s16`;
+  - S16: `T_TDE`, `T_TDEHOST`;
   - survey 15's other programme (`source`) never.
 - **At least one selection criterion besides `--survey`.** Criteria are ANDed.
 - **Every criterion is re-checked on what 4MOST returns**, including survey and subsurvey. A filter the API ignores can never widen the selection. A raw `--filter` can't be re-checked, so it needs another criterion with it.

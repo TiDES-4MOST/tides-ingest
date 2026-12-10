@@ -11,6 +11,7 @@ key per survey (each key only sees its own survey's targets). Run from the repo 
 Needs a LOCAL test database (TIDES_TEST_DB_DATABASE, name containing 'test'): it is emptied.
 """
 
+import json
 import os
 import sys
 
@@ -31,7 +32,7 @@ import sync_ostd                                 # noqa: E402
 
 KEYS = {
     's10': st.SurveyKey('s10', 15, ('tides-sn', 'tides-host'), token='s10-token'),
-    's16': st.SurveyKey('s16', 46, ('s16',), token='s16-token'),
+    's16': st.SurveyKey('s16', 46, ('T_TDE', 'T_TDEHOST'), token='s16-token'),
 }
 ARCSEC = 1 / 3600.0
 FAILURES = []
@@ -54,12 +55,16 @@ def add_s10(conn, ra, dec, mag=19.0):
     return row.tides_id
 
 
-def add_s16(conn, ra, dec, name):
+def add_s16(conn, ra, dec, name, subsurvey='T_TDE'):
+    """subsurvey=None: the upload has no subsurvey at all."""
     upload = conn.execute(text("""
         INSERT INTO s16.uploads (uploaded_by, filename, survey_id) VALUES ('test', 'test.json', 46)
         RETURNING upload_id""")).scalar()
-    params = ('{"template": "s16_template.fits", "ruleset": "s16_rules", "mag": 19.5, '
-              '"mag_type": "LSST_r_AB", "cadence": 0, "s16_object_id": "' + name + '"}')
+    upload_params = {"template": "s16_template.fits", "ruleset": "s16_rules", "mag": 19.5,
+                     "mag_type": "LSST_r_AB", "cadence": 0, "s16_object_id": name}
+    if subsurvey is not None:
+        upload_params["subsurvey"] = subsurvey
+    params = json.dumps(upload_params)
     sid = conn.execute(text("""
         INSERT INTO s16.targets (upload_id, s16_object_id, name, ra, dec, raw_upload_params)
         VALUES (:u, :n, :n, :ra, :dec, CAST(:p AS jsonb)) RETURNING s16_target_id"""),
@@ -84,7 +89,9 @@ def run(engine, keys=KEYS, mode='live'):
 
 def ostd_sync(engine):
     for outbox in fs.OUTBOXES:
-        targets = sync_ostd.fetch_newly_ingested_targets.fn(None, KEYS[outbox.key], outbox.subsurvey)
+        targets = []
+        for subsurvey in outbox.subsurveys:
+            targets += sync_ostd.fetch_newly_ingested_targets.fn(None, KEYS[outbox.key], subsurvey)
         sync_ostd.update_local_tides_master.fn(engine, targets, outbox)
 
 
@@ -210,7 +217,7 @@ def main():
     check(rb['pk_4most'] is not None and rb['linked_targ_id'] == ra_['pk_4most'], "S16 linked_targ_id = S10 pk_4most")
     check(fake.targets[rb['pk_4most']].get('linked_targ_id') == ra_['pk_4most'], "4MOST received linked_targ_id")
     check(fake.targets[rb['pk_4most']]['uploadedfor_survey_id'] == 46
-          and fake.targets[rb['pk_4most']]['subsurvey'] == 's16', "S16 target sent as survey 46 / subsurvey s16")
+          and fake.targets[rb['pk_4most']]['subsurvey'] == 'T_TDE', "S16 target sent as survey 46 / subsurvey T_TDE (as uploaded)")
     check(rb['submitted_at'] is not None, "S16 submitted_at set")
 
     print("\n[B] S16 first, S10 detects it later -> S10 links to S16")
@@ -273,7 +280,7 @@ def main():
     print("\n[H] No S16 key -> S10 still synced, S16 rows stay pending")
     k = add_s10(conn, 60.0, -10.0)
     m = add_s16(conn, 60.0, -10.0, 'S16-H')
-    run(engine, keys={'s10': KEYS['s10'], 's16': st.SurveyKey('s16', 46, ('s16',))})
+    run(engine, keys={'s10': KEYS['s10'], 's16': st.SurveyKey('s16', 46, ('T_TDE', 'T_TDEHOST'))})
     check(s10(conn, k)['pk_4most'] is not None, "S10 row sent")
     check(s16(conn, m)['pk_4most'] is None and s16(conn, m)['sync_pending'], "S16 row still pending")
     run(engine)
@@ -309,6 +316,35 @@ def main():
     check(s10(conn, u_)['linked_targ_id'] == s16(conn, t_)['pk_4most'],
           "second S10 target linked to the S16 one (itself linked)")
 
+    print("\n[M] S16 subsurvey: sent as uploaded (T_TDE / T_TDEHOST); 's16' or none -> not submittable")
+    w1 = add_s16(conn, 100.0, -10.0, 'S16-M-OLD', subsurvey='s16')
+    w2 = add_s16(conn, 101.0, -10.0, 'S16-M-NONE', subsurvey=None)
+    n_calls = len(fake.calls)
+    run(engine)
+    for sid, label in ((w1, "'s16'"), (w2, "no subsurvey")):
+        rw = s16(conn, sid)
+        check(rw['sync_state'] == 'not_submittable' and rw['pk_4most'] is None and 'subsurvey' in rw['sync_last_error'],
+              f"{label} -> not_submittable ({rw['sync_last_error']})")
+    check(not any(m == 'POST' for m, _, _ in fake.calls[n_calls:]), "...and nothing POSTed")
+    x = add_s16(conn, 102.0, -10.0, 'S16-M-HOST', subsurvey='T_TDEHOST')
+    run(engine)
+    rx = s16(conn, x)
+    check(rx['pk_4most'] is not None and fake.targets[rx['pk_4most']]['subsurvey'] == 'T_TDEHOST',
+          "T_TDEHOST row sent as T_TDEHOST")
+    y = add_s16(conn, 103.0, -10.0, 'S16-M-AMB', subsurvey='T_TDEHOST')
+    fake.fail_mode = 'lose_response'
+    run(engine)                                            # created in 4MOST, response lost
+    fake.fail_mode = None
+    check(s16(conn, y)['sync_state'] == 'ambiguous', "S16 POST outcome unknown -> ambiguous")
+    n_calls = len(fake.calls)
+    run(engine)
+    ry = s16(conn, y)
+    lookups = [u for m, u, _ in fake.calls[n_calls:] if m == 'GET' and 'S16-M-AMB' in u]
+    check(ry['sync_state'] is None and ry['pk_4most'] is not None
+          and sum(t['name'] == 'S16-M-AMB' for t in fake.targets.values()) == 1,
+          "ambiguous T_TDEHOST row adopted by name lookup, no duplicate")
+    check(lookups and all('subsurvey=' not in u for u in lookups), "S16 lookup is by name only")
+
     print("\n[J] OSTD ingestion: ids synced exactly (64-bit), linked pairs share one object")
     run(engine)
     fake.ingest()
@@ -323,6 +359,7 @@ def main():
     check(s10(conn, r)['u_obj'] == s16(conn, q)['u_obj'], "link to an inactive target: same object")
     check(len({s10(conn, s_)['u_obj'], s16(conn, t_)['u_obj'], s10(conn, u_)['u_obj']}) == 1,
           "chain of links S10 <- S16 <- S10: one object")
+    check(s16(conn, x)['ostd_targ_id'] is not None, "OSTD ids synced for a T_TDEHOST target too")
     mism = fourmost_links.check_linked_objects(conn)
     check(len(mism) == 1 and int(mism.iloc[0]['tides_id']) == d, "the wrong link is reported as link_mismatch")
     check(len(fourmost_links.check_linked_objects(conn)) == 0, "a mismatch is reported once")

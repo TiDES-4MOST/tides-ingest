@@ -8,7 +8,7 @@ synchronize OSTD target IDs (ostd_targ_id, ostd_u_obj_id) and ingestion dates (d
 the 4MOST transients database (via the API) into the local database:
 
   S10 (tides_master)  with the S10 key, subsurvey tides-sn
-  S16 (s16.targets)   with the S16 key, subsurvey s16 (skipped if FOURMOST_S16_* is not set)
+  S16 (s16.targets)   with the S16 key, subsurveys T_TDE and T_TDEHOST (skipped if FOURMOST_S16_* is not set)
 
 Each 4FS_WI key only sees its own survey's targets. Afterwards it checks that every linked S10/S16
 pair ended up with the same ostd_u_obj_id (fourmost_links.check_linked_objects).
@@ -244,7 +244,9 @@ def sync_ostd_flow(force_full_sync=False):
                     continue
                 try:
                     last_timestamp = get_last_sync_timestamp(engine, outbox, force_full_sync=force_full_sync)
-                    targets = fetch_newly_ingested_targets(last_timestamp, key, outbox.subsurvey)
+                    targets = []
+                    for subsurvey in outbox.subsurveys:
+                        targets += fetch_newly_ingested_targets(last_timestamp, key, subsurvey)
                     updated_rows += update_local_tides_master(engine, targets, outbox)
                 except Exception as e:
                     failed.append(outbox.key)

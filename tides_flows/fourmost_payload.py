@@ -179,21 +179,26 @@ S16_FIELDS = {
     "cal_mag_err_red", "cal_mag_id_blue", "cal_mag_id_green", "cal_mag_id_red",
     "classification", "completeness",
 }
-S16_SUBSURVEY = "s16"
+# S16's subsurveys in 4MOST (survey 46). 4MOST has no "s16": the first live S16 POST with it
+# (2026-12-10) got an HTML "Internal error 500" page. S16 chooses one per target in its upload.
+S16_SUBSURVEYS = ("T_TDE", "T_TDEHOST")
 S16_REQUIRED = ("template", "ruleset", "mag", "mag_type")
 
 
 def build_s16_payload(row, survey_id, linked_targ_id=None):
     """
     The POST payload for one s16.targets row (dict-like): S16's own upload fields, with the
-    fields TiDES is responsible for forced (survey id, subsurvey, name, position, is_active).
-    S16 chooses template, ruleset, cadence, exposure times etc.; we only check what 4MOST would
-    certainly refuse. Returns (payload, None) or (None, reason_it_cannot_be_submitted).
+    fields TiDES is responsible for forced (survey id, name, position, is_active).
+    S16 chooses subsurvey, template, ruleset, cadence, exposure times etc.; nothing is defaulted.
+    We only check what 4MOST would certainly refuse; the subsurvey must be one of S16_SUBSURVEYS. Returns (payload, None) or (None, reason_it_cannot_be_submitted).
     """
     ra, dec, reason = checked_position(row.get('ra'), row.get('dec'))
     if reason:
         return None, reason
     params = _as_dict(row.get('raw_upload_params'))
+    subsurvey = params.get('subsurvey')
+    if subsurvey not in S16_SUBSURVEYS:
+        return None, f'subsurvey {subsurvey!r} is not one of {", ".join(S16_SUBSURVEYS)}'
     missing = [f for f in S16_REQUIRED if params.get(f) in (None, '')]
     if missing:
         return None, f'missing {", ".join(missing)} (needed by 4MOST)'
@@ -205,7 +210,7 @@ def build_s16_payload(row, survey_id, linked_targ_id=None):
     payload = {k: v for k, v in params.items() if k in S16_FIELDS and v is not None}
     payload.update({
         "uploadedfor_survey_id": int(survey_id),
-        "subsurvey": S16_SUBSURVEY,
+        "subsurvey": subsurvey,
         "name": str(row['name']),
         "ra": ra,
         "dec": dec,

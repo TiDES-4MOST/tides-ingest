@@ -3,8 +3,9 @@ fourmost_sync.py
 
 Pushes two "outboxes" to the 4MOST transients API, each with its own 4FS_WI key:
 
-  S10 (TiDES)  tides_master   survey 15, subsurvey tides-sn   key FOURMOST_*
-  S16          s16.targets    survey 46, subsurvey s16        key FOURMOST_S16_*
+  S10 (TiDES)  tides_master   survey 15, subsurvey tides-sn              key FOURMOST_*
+  S16          s16.targets    survey 46, subsurvey T_TDE or T_TDEHOST    key FOURMOST_S16_*
+                                         (S16's choice, from its upload)
 
 S10 is always handled first in a run, then S16. Each 4FS_WI key only sees its own survey's targets,
 so every request for a row goes through that survey's own FourmostClient. When both surveys have
@@ -23,7 +24,7 @@ Rules:
   2. A row is marked sync_state='ambiguous' (and committed) BEFORE its POST is sent, and only
      un-marked when 4MOST's answer is clear. So a POST whose outcome we cannot know (timeout,
      connection reset, 5xx, an HTML page with 200, or this process dying mid-request) stays
-     'ambiguous' and is looked up by name + subsurvey + position BEFORE it is ever POSTed again.
+     'ambiguous' and is looked up by name (+ subsurvey for S10) + position BEFORE it is ever POSTed again.
      That is what stops duplicates (4MOST does not require transient names to be unique).
   3. If a batch POST is rejected (4xx), the items are retried one by one, so one bad row
      cannot block the other 49 forever.
@@ -78,7 +79,7 @@ class Outbox:
     order: int               # run order: S10 first
     table: str
     id_col: str
-    subsurvey: str           # what we POST with, and look ambiguous rows up by
+    subsurveys: tuple        # the 4MOST subsurveys this outbox's rows are sent with
     log_column: str          # the tides_4most_log column for this table's ids
     synced_extra_sql: str    # extra SET items in mark_synced
     touch_sql: str           # extra SET items on every state change
@@ -95,10 +96,10 @@ class Outbox:
             provenance.log_s16_events(conn, rows, event_type, **fixed)
 
 
-S10 = Outbox('s10', 1, 'tides_master', 'tides_id', 'tides-sn', 'tides_ids',
+S10 = Outbox('s10', 1, 'tides_master', 'tides_id', ('tides-sn',), 'tides_ids',
              synced_extra_sql=", mag_4most = COALESCE(CAST(:mag AS DOUBLE PRECISION), mag_4most)",
              touch_sql="")
-S16 = Outbox('s16', 2, 's16.targets', 's16_target_id', fp.S16_SUBSURVEY, 's16_target_ids',
+S16 = Outbox('s16', 2, 's16.targets', 's16_target_id', fp.S16_SUBSURVEYS, 's16_target_ids',
              synced_extra_sql=(", submitted_at = COALESCE(submitted_at, "
                                "CASE WHEN CAST(:pk AS BIGINT) IS NOT NULL THEN now() END)"),
              touch_sql=", updated_at = now()")
@@ -301,13 +302,18 @@ def reconcile_ambiguous(client, conn):
     for row in read_rows(conn, outbox, "sync_state = 'ambiguous'"):
         if client.is_down:
             break
-        flt = f"name={quote(str(row['name']))}&subsurvey={quote(outbox.subsurvey)}"
+        # S10 (one subsurvey) also filters by subsurvey: survey 15 is shared with 'source'. S16 looks
+        # up by name only (its names are unique), never by the row's stored subsurvey: old rows
+        # hold 's16'. Either way every target found must be in one of the outbox's subsurveys.
+        flt = f"name={quote(str(row['name']))}"
+        if len(outbox.subsurveys) == 1:
+            flt += f"&subsurvey={quote(outbox.subsurveys[0])}"
         outcome, body = client.call('GET', [row['row_id']], flt=flt)
         if outcome != 'ok':
             conn.commit()
             continue                                            # still ambiguous; next run
         found, next_page = results_of(body)
-        if any(str(f.get('name')) != str(row['name']) or f.get('subsurvey') != outbox.subsurvey for f in found):
+        if any(str(f.get('name')) != str(row['name']) or f.get('subsurvey') not in outbox.subsurveys for f in found):
             mark_problem(conn, outbox, row['row_id'], None, 'name lookup returned other targets: filter not applied?')
         elif not found:                                         # never created: POST again below
             conn.execute(text(f"""
